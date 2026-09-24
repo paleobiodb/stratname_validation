@@ -1,0 +1,1 @@
+NOTE: s2_search.json is hand-written from the documented Graph API shape (unauthenticated capture got HTTP 429); replace with a real capture once S2_API_KEY is available.

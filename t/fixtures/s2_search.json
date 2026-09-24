@@ -1,0 +1,4 @@
+{"total": 2, "offset": 0, "next": 2, "data": [
+ {"paperId": "0000000000000000000000000000000000000001", "title": "Palynostratigraphy of the Hell Creek Formation, Montana, USA", "abstract": "The Hell Creek Formation of eastern Montana is Maastrichtian in age ...", "year": 2004, "venue": "Cretaceous Research", "externalIds": {"DOI": "10.0000/example.1"}, "authors": [{"authorId": "1", "name": "A. Author"}, {"authorId": "2", "name": "B. Author"}]},
+ {"paperId": "0000000000000000000000000000000000000002", "title": "A title with no abstract", "abstract": null, "year": null, "venue": "", "externalIds": null, "authors": []}
+]}
