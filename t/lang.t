@@ -1,7 +1,7 @@
 use strict; use warnings; use utf8;
 use Test::More;
 use FindBin; use lib "$FindBin::Bin/../lib";
-use StratLang qw(check_language find_positional_modifier);
+use StratLang qw(check_language find_positional_modifier suffix_classes);
 binmode Test::More->builder->$_, ':utf8' for qw(output failure_output todo_output);
 
 # [name, cc, expected class, expected lang (for NON_ENGLISH)]
@@ -88,5 +88,17 @@ $m = find_positional_modifier("Lowermost Visby Beds");
 is($m->{stripped}, "Visby Beds", "Lowermost prefix");
 $m = find_positional_modifier("Calcari grigi inferiori", "it");
 is($m->{stripped}, "Calcari grigi", "it modifier");
+
+# suffix_classes (Section 11 Q13): one non-empty class per language, drawn
+# from the same %LEX generic-word lists used for the language check itself.
+{
+  my $classes = suffix_classes();
+  is(scalar @$classes, 5, 'one class per language (en/fr/de/es/it)');
+  ok(!(grep { !@$_ } @$classes), 'no empty classes');
+  my ($en) = grep { grep { $_ eq 'formation' } @$_ } @$classes;
+  ok($en, 'the en class contains rank/lithology words');
+  ok((grep { $_ eq 'limestone' } @$en), 'e.g. limestone, per the plan\'s own Section 1 example');
+  ok((grep { $_ eq 'bed' } @$en) && (grep { $_ eq 'beds' } @$en), 'both bed and beds present');
+}
 
 done_testing;

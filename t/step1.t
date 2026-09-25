@@ -137,6 +137,8 @@ my %ctx = (name => 'Foo Formation', country_name => 'France', country_terms => [
                         ollama => $o, tools => $tools, db => $db, rank_mode => 'strict',
                         country_name => 'France', country_terms => ['France'], rank_full => 'Formation');
   is($r->{status}, 'unconfirmed', 'wrong rank in strict mode does not confirm');
+  is(scalar @{ $r->{rank_mismatch} }, 1, 'the near-miss is captured for Step 2c, not discarded');
+  is($r->{rank_mismatch}[0]{rank_stated_in_hit}, 'Member');
 }
 
 # verify_step1: strict rank mode succeeds when the hit states the exact rank

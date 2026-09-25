@@ -1,0 +1,188 @@
+package StratPipeline;
+# Per-name orchestration (plan Section 2/4): ties the positional-modifier
+# both-forms check, Step 1 (+1b retry), Wrong Country, and Step 2 together into
+# the single "raw result" StratGroupReconcile needs for its end-of-group pass.
+# Doesn't decide anything group-wide itself (no sibling-rescue, no Invalid-rank,
+# no final documentation call) -- that's StratGroupReconcile's job, once every
+# member of the concept group has gone through process_name.
+use strict; use warnings;
+use StratLang;
+use StratRank;
+use StratCountry;
+use StratSearch qw(hits_for_candidate);
+use StratStep1 qw(verify_step1);
+use StratStep2 qw(verify_step2);
+use StratPositionalModifier;
+use StratWrongCountry qw(determine_wrong_country);
+use Exporter 'import';
+our @EXPORT_OK = qw(process_name run_group);
+
+# process_name(stratn_no, name, rank, cc, early_age, late_age, rank_mode,
+#   siblings => [ {name=>,confirmed=>}, ... ], sibling_ccs => [...],
+#   ollama, tools, db, s2_http, xdd_http, exceptions => \%exceptions (mutated
+#   in place when a positional-modifier name is newly confirmed),
+#   suffix_classes => [ [...], ... ])
+# -> { stratn_no, name, rank, rank_full, rank_mode, raw_status =>
+#        'valid'|'misspelling'|'wrong_country'|'unresolved'|'pipeline_error',
+#      ...evidence fields depending on raw_status... }
+# Never dies: any exception anywhere in the chain (a network failure that
+# exhausted StratHTTP's retries, a DB hiccup, anything unexpected) is caught
+# here and turned into raw_status => 'pipeline_error' with a `note` -- a single
+# name's failure must not abort a 27,000-name batch run (Section 7's "pipeline
+# error -- needs review" status, applied at the row level).
+sub process_name {
+  my (%a) = @_;
+  my %base = (stratn_no => $a{stratn_no}, name => $a{name}, rank => $a{rank},
+              rank_mode => $a{rank_mode});
+
+  my $result = eval { _process_name(%a, base => \%base) };
+  return $result unless $@;
+  my $err = $@;
+  return { %base, raw_status => 'pipeline_error', note => "process_name died: $err" };
+}
+
+sub _process_name {
+  my (%a) = @_;
+  my %base = %{ $a{base} };
+  my $name       = $a{name};
+  my $rank_full  = StratRank::rank_name($a{rank});
+  my $country    = StratCountry::country_info($a{cc});
+  my @terms      = StratCountry::country_terms($a{cc});
+  my $bottom     = $a{early_age};
+  my $top        = $a{late_age};
+  $base{rank_full} = $rank_full;
+
+  my %ctx = (
+    bottom => $bottom, top => $top,
+    country_name => ($country ? $country->{name} : $a{cc}), country_terms => \@terms,
+    rank_full => $rank_full, rank_mode => $a{rank_mode},
+    ollama => $a{ollama}, tools => $a{tools}, db => $a{db},
+    s2_http => $a{s2_http}, xdd_http => $a{xdd_http},
+  );
+
+  if (StratLang::find_positional_modifier($name)) {
+    my $mr = StratPositionalModifier::check_both_forms(%ctx, name => $name,
+      exceptions => $a{exceptions}, s2_http => $a{s2_http}, xdd_http => $a{xdd_http},
+      hits_for => $a{hits_for});
+
+    if ($mr->{status} eq 'valid_as_is') {
+      StratPositionalModifier::add_exception($a{exceptions}, $name)
+        if $mr->{add_to_exceptions} && $a{exceptions};
+      my $res = $mr->{result};
+      return { %base, raw_status => 'valid',
+               hit                       => $res ? $res->{hit} : undef,
+               age_suspect               => $res ? $res->{age_suspect} : 0,
+               rank_stated_in_hit        => $res ? $res->{rank_stated_in_hit} : undef,
+               rank_correction_candidate => $res ? $res->{rank_correction_candidate} : undef };
+    }
+    if ($mr->{status} eq 'misspelling') {
+      return { %base, raw_status => 'misspelling', target => $mr->{target}, citation => $mr->{result}{hit} };
+    }
+    # 'unresolved': chain into Wrong Country / Step 2, using the GIVEN
+    # (prefixed) form's own evidence -- $mr->{full} -- exactly as a plain
+    # Step 1 call's result would be used below.
+    return _after_step1(%a, base => \%base, ctx => \%ctx, step1 => $mr->{full});
+  }
+
+  my $search = StratRank::search_name($name, $rank_full);
+  my @hits = $a{hits_for}
+    ? $a{hits_for}->($search)
+    : hits_for_candidate($search, s2_http => $a{s2_http}, xdd_http => $a{xdd_http},
+        bottom => $bottom, top => $top, db => $a{db});
+  my $r1 = verify_step1(%ctx, name => $search, hits => \@hits);
+
+  if ($r1->{status} eq 'valid') {
+    return { %base, raw_status => 'valid', hit => $r1->{hit}, age_suspect => $r1->{age_suspect},
+             rank_stated_in_hit => $r1->{rank_stated_in_hit},
+             rank_correction_candidate => $r1->{rank_correction_candidate} };
+  }
+  return _after_step1(%a, base => \%base, ctx => \%ctx, step1 => $r1);
+}
+
+# Shared continuation once a Step 1-shaped result (from either the plain path
+# or the positional-modifier path's given form) came back anything other than
+# 'valid': try Wrong Country if there's country_mismatch evidence, then Step 2.
+sub _after_step1 {
+  my (%a) = @_;
+  my %base = %{ $a{base} };
+  my %ctx  = %{ $a{ctx} };
+  my $r1   = $a{step1};
+
+  if ($r1->{country_mismatch} && @{ $r1->{country_mismatch} }) {
+    my $wc = determine_wrong_country(
+      name => $a{name}, rank_full => $ctx{rank_full}, bottom => $ctx{bottom}, top => $ctx{top},
+      given_country_name => $ctx{country_name}, country_mismatch => $r1->{country_mismatch},
+      sibling_ccs => $a{sibling_ccs} // [], ollama => $a{ollama});
+
+    return { %base, raw_status => 'wrong_country', countries => $wc->{countries} }
+      if $wc->{status} eq 'wrong_country';
+    # A legitimate cross-border concept group (Section 11 Q18): this row gets
+    # the same group-based "assume valid" rescue Step 2b uses for thin-
+    # literature spelling siblings, not a Wrong Country flag.
+    return { %base, raw_status => 'valid', cross_border_rescue => $wc->{matched_country} }
+      if $wc->{status} eq 'cross_border_rescue';
+    # 'homonym' or 'none': falls through to Step 2 below.
+  }
+
+  my $r2 = verify_step2(
+    name => $a{name}, cc => $a{cc}, bottom => $ctx{bottom}, top => $ctx{top},
+    country_name => $ctx{country_name}, country_terms => $ctx{country_terms},
+    rank_full => $ctx{rank_full}, rank_mode => $ctx{rank_mode},
+    ollama => $a{ollama}, tools => $a{tools}, db => $a{db},
+    s2_http => $a{s2_http}, xdd_http => $a{xdd_http}, hits_for => $a{hits_for},
+    siblings => $a{siblings} // [], suffix_classes => $a{suffix_classes} // [],
+  );
+  if ($r2->{status} eq 'misspelling') {
+    return { %base, raw_status => 'misspelling', target => $r2->{target}, citation => $r2->{citation},
+             rank_stated_in_hit => $r2->{rank_stated_in_hit},
+             rank_correction_candidate => $r2->{rank_correction_candidate} };
+  }
+
+  return { %base, raw_status => 'unresolved', rank_mismatch => $r1->{rank_mismatch} // [] };
+}
+
+sub _norm { my ($s) = @_; $s = lc($s // ''); $s =~ s/\s+/ /g; $s =~ s/^\s+|\s+$//g; return $s }
+
+# run_group(\@rows, %shared) -> \@raw_results, ready for
+# StratGroupReconcile::reconcile_group. \@rows is one concept group's rows
+# (stratn_no, rank, name, cc, early_age, late_age); %shared carries everything
+# common to the whole group (ollama, tools, db, s2_http, xdd_http, exceptions,
+# suffix_classes, hits_for). Determines rank_mode per name here, since that
+# needs the WHOLE group's rows (a name used at >1 distinct rank within the
+# group is 'strict' for all its rows; used at exactly one rank is 'soft') --
+# this is the one piece of "look at the whole group first" buffering the plan
+# anticipates (Section 2), done before any per-row search, not a second pass
+# over the dataset. `process_name`, if given in %shared, overrides the real
+# per-name call (for tests); confirmed-so-far tracking (which siblings have
+# already validated earlier in this same loop) is passed through for Step 2's
+# suffix fast-path only -- a sibling not yet reached just doesn't get that
+# shortcut, and is still caught correctly by StratGroupReconcile afterward.
+sub run_group {
+  my ($rows, %shared) = @_;
+  my $process = delete $shared{process_name} // \&process_name;
+
+  my %ranks_seen;
+  for my $row (@$rows) { $ranks_seen{ _norm($row->{name}) }{ $row->{rank} } = 1 }
+
+  my %confirmed;
+  my @raw;
+  for my $row (@$rows) {
+    my $rank_mode = (keys %{ $ranks_seen{ _norm($row->{name}) } } > 1) ? 'strict' : 'soft';
+    my @others    = grep { $_->{stratn_no} != $row->{stratn_no} } @$rows;
+    my @siblings  = map { { name => $_->{name}, confirmed => $confirmed{ $_->{stratn_no} } ? 1 : 0 } } @others;
+    my %seen_cc;
+    my @sibling_ccs = grep { !$seen_cc{$_}++ } map { $_->{cc} } @others;
+
+    my $r = $process->(
+      stratn_no => $row->{stratn_no}, name => $row->{name}, rank => $row->{rank},
+      cc => $row->{cc}, early_age => $row->{early_age}, late_age => $row->{late_age},
+      rank_mode => $rank_mode, siblings => \@siblings, sibling_ccs => \@sibling_ccs,
+      %shared,
+    );
+    $confirmed{ $row->{stratn_no} } = 1 if $r->{raw_status} eq 'valid';
+    push @raw, $r;
+  }
+  return \@raw;
+}
+
+1;

@@ -1,0 +1,119 @@
+use strict; use warnings;
+use Test::More;
+use FindBin; use lib "$FindBin::Bin/../lib";
+use JSON::PP;
+use StratOllama;
+use StratWrongCountry qw(cross_border_rescue judge_wrong_country_hit determine_wrong_country);
+
+sub ollama_with {
+  my (@resps) = @_;
+  return StratOllama->new(transport => sub {
+    my ($url, $json) = @_;
+    my $r = shift(@resps) or die "ollama_with: ran out of canned responses\n";
+    return { status => 200, content => JSON::PP::encode_json($r) };
+  });
+}
+sub content_resp { { message => { role => 'assistant', content => $_[0] } } }
+sub same_unit_resp { my (%f) = @_;
+  content_resp(JSON::PP::encode_json({ same_unit => JSON::PP::true, reasoning => 'x', %f })) }
+
+my $hit = { title => 'The Foo Formation of Bavaria', venue => 'v', year => 2020 };
+
+# --- cross_border_rescue -----------------------------------------------------
+{
+  my @mismatch = ({ country_mentioned => 'Germany', hit => $hit });
+  is(cross_border_rescue(\@mismatch, ['DE']), 'DE', 'matches sibling country by name');
+  is(cross_border_rescue(\@mismatch, ['FR']), undef, 'no sibling matches');
+  is(cross_border_rescue(\@mismatch, []), undef, 'no siblings at all');
+  @mismatch = ({ country_mentioned => 'Bavaria, Germany', hit => $hit });
+  is(cross_border_rescue(\@mismatch, ['DE']), 'DE', 'lenient substring match');
+}
+
+# --- judge_wrong_country_hit --------------------------------------------------
+{
+  my $m = { country_mentioned => 'Germany', hit => $hit, age_tier => 1, rank_stated_in_hit => 'Formation' };
+  my $o = ollama_with(same_unit_resp(same_unit => JSON::PP::true, reasoning => 'distinctive name, ages match'));
+  my $j = judge_wrong_country_hit($o, $m, name => 'Foo Formation', rank_full => 'Formation',
+    bottom => 90, top => 80, given_country_name => 'France');
+  is($j->{same_unit}, 1);
+  ok(!$j->{pipeline_error});
+
+  $o = ollama_with(same_unit_resp(same_unit => JSON::PP::false));
+  $j = judge_wrong_country_hit($o, $m, name => 'Sandstone Formation', rank_full => 'Formation',
+    bottom => 90, top => 80, given_country_name => 'France');
+  is($j->{same_unit}, 0);
+
+  $o = ollama_with(content_resp('nope'), content_resp('still nope'));
+  $j = judge_wrong_country_hit($o, $m, name => 'Foo', rank_full => 'Formation', bottom => 1, top => 1,
+    given_country_name => 'France');
+  ok($j->{pipeline_error}, 'malformed twice -> pipeline_error, not a silent guess');
+}
+
+# --- determine_wrong_country --------------------------------------------------
+
+my %base = (name => 'Foo Formation', rank_full => 'Formation', bottom => 90, top => 80,
+            given_country_name => 'France');
+
+# no mismatched hits at all
+is_deeply(determine_wrong_country(%base, country_mismatch => [], ollama => undef),
+  { status => 'none' }, 'nothing to decide');
+
+# cross-border rescue takes priority, no LLM call needed
+{
+  my $o = StratOllama->new(transport => sub { die "should never be called\n" });
+  my $r = determine_wrong_country(%base, ollama => $o,
+    country_mismatch => [{ country_mentioned => 'Germany', hit => $hit, age_tier => 1 }],
+    sibling_ccs => ['DE']);
+  is($r->{status}, 'cross_border_rescue');
+  is($r->{matched_country}, 'DE');
+}
+
+# genuine wrong country: same_unit confirmed, no sibling to rescue via
+{
+  my $o = ollama_with(same_unit_resp());
+  my $r = determine_wrong_country(%base, ollama => $o,
+    country_mismatch => [{ country_mentioned => 'Germany', hit => $hit, age_tier => 1 }],
+    sibling_ccs => ['FR']);   # given country's own code, not a rescue match
+  is($r->{status}, 'wrong_country');
+  is_deeply($r->{countries}, ['Germany']);
+}
+
+# coincidental homonym: judged not the same unit -> discarded
+{
+  my $o = ollama_with(same_unit_resp(same_unit => JSON::PP::false));
+  my $r = determine_wrong_country(%base, ollama => $o,
+    country_mismatch => [{ country_mentioned => 'Germany', hit => $hit, age_tier => 3 }],
+    sibling_ccs => []);
+  is($r->{status}, 'homonym');
+}
+
+# multiple mismatched hits, more than one country confirmed -> both captured,
+# deduped
+{
+  my $o = ollama_with(same_unit_resp(), same_unit_resp(), same_unit_resp(same_unit => JSON::PP::false));
+  my $r = determine_wrong_country(%base, ollama => $o,
+    country_mismatch => [
+      { country_mentioned => 'Germany', hit => $hit, age_tier => 1 },
+      { country_mentioned => 'Germany', hit => $hit, age_tier => 1 },   # duplicate country
+      { country_mentioned => 'Austria', hit => $hit, age_tier => 2 },   # judged homonym
+    ],
+    sibling_ccs => []);
+  is($r->{status}, 'wrong_country');
+  is_deeply($r->{countries}, ['Germany'], 'deduped, and the homonym-judged one excluded');
+}
+
+# a pipeline_error on one hit doesn't block a genuine confirmation from another
+{
+  my $o = ollama_with(content_resp('nope'), content_resp('still nope'), same_unit_resp());
+  my $r = determine_wrong_country(%base, ollama => $o,
+    country_mismatch => [
+      { country_mentioned => 'Germany', hit => $hit, age_tier => 1 },
+      { country_mentioned => 'Austria', hit => $hit, age_tier => 1 },
+    ],
+    sibling_ccs => []);
+  is($r->{status}, 'wrong_country');
+  is_deeply($r->{countries}, ['Austria']);
+  ok($r->{judged}[0]{judgment}{pipeline_error}, 'the errored hit is still logged');
+}
+
+done_testing;

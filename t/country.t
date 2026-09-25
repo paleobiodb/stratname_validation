@@ -5,9 +5,11 @@ use StratCountry qw(country_info country_terms all_codes);
 binmode Test::More->builder->$_, ':utf8' for qw(output failure_output todo_output);
 
 my @codes = all_codes();
-is(scalar(grep { $_ ne 'XK' } @codes), 249, '249 ISO alpha-2 codes');
+is(scalar(grep { $_ ne 'XK' && $_ ne 'UK' && !/^O[1-7]$/ } @codes), 249, '249 ISO alpha-2 codes');
 ok((grep { $_ eq 'XK' } @codes), 'XK extra present');
-ok(!(grep { !/^[A-Z]{2}$/ } @codes), 'all codes well-formed');
+ok((grep { $_ eq 'UK' } @codes), 'UK present (pbdb.country_map uses UK, not GB)');
+is(scalar(grep { /^O[1-7]$/ } @codes), 7, 'seven ocean-basin pseudo-codes present');
+ok(!(grep { !/^([A-Z]{2}|O[1-7])$/ } @codes), 'all codes well-formed');
 
 is(country_info('fr')->{name}, 'France', 'case-insensitive');
 is(country_info('FR')->{adjective}, 'French');
@@ -23,4 +25,12 @@ my @gb = country_terms('GB');
 ok((grep { $_ eq 'England' } @gb) && (grep { $_ eq 'British' } @gb), 'GB terms include England/British');
 ok(!(grep { $_ eq 'Denmark' } country_terms('GL')), 'GL terms do not include Denmark');
 is(join('|', country_terms('BW')), 'Botswana', 'terms for no-adjective country');
+
+# pbdb.country_map reconciliation (2026-09-24)
+is(country_info('UK')->{name}, 'United Kingdom', 'UK resolves (the code actually used in strat_names_view)');
+is(country_info('UK')->{adjective}, 'British');
+ok((grep { $_ eq 'GB' } country_terms('UK')), 'UK terms include GB itself');
+is(country_info('O2')->{name}, 'North Atlantic', 'ocean-basin pseudo-code resolves to something, not undef');
+ok((grep { $_ eq 'Ivory Coast' } country_terms('CI')), 'literature-common name present (Cote d\'Ivoire -> Ivory Coast)');
+ok((grep { $_ eq 'Congo-Kinshasa' } country_terms('CD')), 'country_map phrasing added as an alias, not a replacement');
 done_testing;

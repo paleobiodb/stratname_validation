@@ -212,6 +212,7 @@ sub verify_step1 {
   my $max_hits  = $a{max_hits} // 8;
 
   my @country_mismatch;
+  my @rank_mismatch;
   my @judged;
   my $n = 0;
   for my $hit (@$hits) {
@@ -229,8 +230,16 @@ sub verify_step1 {
       next if defined $tier && $tier == 3;  # clearly different -- doesn't confirm this hit
       if ($rank_mode eq 'strict') {
         my $stated = $j->{rank_stated_in_hit};
-        next unless defined $stated && length $stated
-                 && defined $a{rank_full} && lc($stated) eq lc($a{rank_full});
+        my $ok = defined $stated && length $stated
+              && defined $a{rank_full} && lc($stated) eq lc($a{rank_full});
+        # Otherwise-good hit (country/age fine), just not at this row's exact
+        # rank -- not a confirmation, but real evidence for Step 2c's fallback
+        # (Section 2c: if no rank-sibling validates either, this reduces to the
+        # singleton rank-correction case, which needs exactly this: what rank
+        # the literature actually attests, and the hit that attests it).
+        push @rank_mismatch, { rank_stated_in_hit => $stated, hit => $hit, age_tier => $tier }
+          if !$ok && defined $stated && length $stated;
+        next unless $ok;
       }
       my $rank_diff = defined $a{rank_full} && length($j->{rank_stated_in_hit} // '')
                     && lc($j->{rank_stated_in_hit}) ne lc($a{rank_full});
@@ -252,14 +261,22 @@ sub verify_step1 {
         # still worth keeping -- e.g. evidence for a legitimate cross-border
         # concept group -- even though this row itself is already Valid.
         country_mismatch => \@country_mismatch,
+        rank_mismatch     => \@rank_mismatch,
         judged => \@judged,
       };
     }
     elsif ($j->{country_match} eq 'other') {
-      push @country_mismatch, { country_mentioned => $j->{country_mentioned}, hit => $hit };
+      # Carries the same age/rank evidence as a 'given' confirmation would, since
+      # a later Wrong-Country step (Section 2/Q18-19) needs it to judge "same
+      # unit, wrong country" vs. a coincidental homonym: a distinctive name with
+      # rank/age consistent with the given values is more likely genuine.
+      my $tr = _age_tier($db, $bottom, $top, $j->{resolved_intervals});
+      push @country_mismatch, { country_mentioned => $j->{country_mentioned}, hit => $hit,
+        age_tier => $tr->{tier}, rank_stated_in_hit => $j->{rank_stated_in_hit} };
     }
   }
-  return { status => 'unconfirmed', country_mismatch => \@country_mismatch, judged => \@judged };
+  return { status => 'unconfirmed', country_mismatch => \@country_mismatch,
+           rank_mismatch => \@rank_mismatch, judged => \@judged };
 }
 
 1;

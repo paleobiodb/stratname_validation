@@ -1,6 +1,15 @@
 package StratCountry;
-# Static ISO-3166-1 alpha-2 table: code -> formal name, adjectival form, alternate names.
+# Static ISO-3166-1-ish table: code -> formal name, adjectival form, alternate names.
 # Every code is its own "country" (GL is not folded into DK, etc.), per the plan.
+# Patched (2026-09-24) against the live `pbdb.country_map` table -- the actual
+# authoritative source for this dataset's `cc` values, and not quite plain
+# ISO-3166: it uses UK (not GB) for the United Kingdom, and has seven ocean-basin
+# pseudo-codes (O1-O7) for marine occurrences with no country. Confirmed only O2/
+# O3/O4/O6 actually appear in strat_names_view (27 rows total) and don't need any
+# special handling beyond having *an* entry (per user decision). Codes/names
+# reconciled against country_map's 256 rows; adjectives/alternates are still
+# hand-curated (country_map has neither) and were extended with country_map's
+# own phrasing wherever it wasn't already covered by an existing alternate.
 use strict; use warnings; use utf8;
 use Exporter 'import';
 our @EXPORT_OK = qw(country_info country_terms all_codes);
@@ -57,7 +66,7 @@ BL|Saint Barthélemy|
 BM|Bermuda|Bermudian
 BN|Brunei|Bruneian|Brunei Darussalam
 BO|Bolivia|Bolivian
-BQ|Bonaire, Sint Eustatius and Saba||Bonaire
+BQ|Bonaire, Sint Eustatius and Saba||Bonaire;Bonaire, Sint Eustatius, and Saba
 BR|Brazil|Brazilian
 BS|Bahamas|Bahamian
 BT|Bhutan|Bhutanese
@@ -67,7 +76,7 @@ BY|Belarus|Belarusian
 BZ|Belize|Belizean
 CA|Canada|Canadian
 CC|Cocos (Keeling) Islands|
-CD|Democratic Republic of the Congo|Congolese|DR Congo;Zaire
+CD|Democratic Republic of the Congo|Congolese|DR Congo;Zaire;Congo-Kinshasa
 CF|Central African Republic|Central African
 CG|Congo|Congolese|Republic of the Congo;Congo-Brazzaville
 CH|Switzerland|Swiss
@@ -99,8 +108,8 @@ ES|Spain|Spanish
 ET|Ethiopia|Ethiopian
 FI|Finland|Finnish
 FJ|Fiji|Fijian
-FK|Falkland Islands|Falkland|Malvinas
-FM|Micronesia|Micronesian|Federated States of Micronesia
+FK|Falkland Islands|Falkland|Malvinas;Falkland Islands (Malvinas)
+FM|Micronesia|Micronesian|Federated States of Micronesia;Micronesia, Federated States of
 FO|Faroe Islands|Faroese|Faeroe Islands
 FR|France|French
 GA|Gabon|Gabonese
@@ -168,7 +177,7 @@ MA|Morocco|Moroccan
 MC|Monaco|Monegasque
 MD|Moldova|Moldovan|Moldavia
 ME|Montenegro|Montenegrin
-MF|Saint Martin (French part)|
+MF|Saint Martin (French part)||Saint Martin
 MG|Madagascar|Malagasy
 MH|Marshall Islands|Marshallese
 MK|North Macedonia|Macedonian|Macedonia
@@ -199,6 +208,13 @@ NP|Nepal|Nepalese|Nepali
 NR|Nauru|Nauruan
 NU|Niue|
 NZ|New Zealand|
+O1|Arctic Ocean|
+O2|North Atlantic|
+O3|South Atlantic|
+O4|North Pacific|
+O5|South Pacific|
+O6|Indian Ocean|
+O7|Southern Ocean|
 OM|Oman|Omani
 PA|Panama|Panamanian
 PE|Peru|Peruvian
@@ -258,16 +274,17 @@ TV|Tuvalu|
 TW|Taiwan|Taiwanese
 TZ|Tanzania|Tanzanian
 UA|Ukraine|Ukrainian
+UK|United Kingdom|British|Great Britain;Britain;England;Scotland;Wales;Northern Ireland;English;Scottish;Welsh;GB
 UG|Uganda|Ugandan
 UM|United States Minor Outlying Islands|
 US|United States|American|USA;U.S.;United States of America
 UY|Uruguay|Uruguayan
 UZ|Uzbekistan|Uzbek
-VA|Vatican City|
+VA|Vatican City||Holy See
 VC|Saint Vincent and the Grenadines|
 VE|Venezuela|Venezuelan
-VG|British Virgin Islands|
-VI|U.S. Virgin Islands|
+VG|British Virgin Islands||Virgin Islands, British
+VI|U.S. Virgin Islands||Virgin Islands, U.S.
 VN|Vietnam|Vietnamese|Viet Nam
 VU|Vanuatu|
 WF|Wallis and Futuna|

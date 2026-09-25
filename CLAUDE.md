@@ -13,6 +13,28 @@ Phase 2 (per-name language check) is implemented; Phase 3 is partly built (offli
 - `Additional_stratigraphic_terms_for_the_language_check_routine` holds term lists
   (%is_rock_type, %is_null) extracted from the real dataset. They are merged into
   `lib/StratLang.pm`.
+- **Confirmed (2026-09-24): the real input is `pbdb.strat_names_view`**, ordered by
+  `stratc_no` — not an external CSV. Live counts: 27,179 rows / 22,811 concept groups,
+  matching the plan's "~27,000 names / 22,831 groups" closely. Schema matches the plan's
+  documented columns (`stratn_no`, `stratc_no`, `rank`, `name`, `cc`, `early_age`,
+  `late_age`) plus extra columns the plan never mentions and this pipeline doesn't use:
+  `canonical` (a PBDB display/sort key, e.g. "Agua de Lucho" -> "Lucho" — NOT a proper-
+  noun/generic decomposition, don't use it for the Section 5 translation task),
+  `n_colls`/`n_occs`, `lat_min/max`/`lng_min/max` (the spatial data Section 11 Q14 already
+  said not to use), `lithology1`/`lithology2`, and PBDB provenance columns. Only `rank`
+  values `Fm`/`Gp`/`Mbr` actually occur in the live data (no `SGp`/`SubGp`/`Bed` yet).
+  Exactly one row (`stratn_no` 13591) has a null `name` — the reader needs to handle/skip
+  that. Every row has both ages populated (no null `early_age`/`late_age`).
+- **`cc` is NOT plain ISO-3166 — it's `pbdb.country_map`'s own 256-code system**, and that
+  table (live in the same MariaDB, `cc`/`continent`/`name` columns) is the authoritative
+  source for what `cc` values actually appear. Two deviations that matter: it uses `UK`
+  (not `GB`) for the United Kingdom — 1,449 rows, the 4th most common code in the whole
+  dataset — and it has seven ocean-basin pseudo-codes `O1`-`O7` (Arctic/N.Atlantic/
+  S.Atlantic/N.Pacific/S.Pacific/Indian/Southern) for marine occurrences with no country;
+  confirmed only `O2`/`O3`/`O4`/`O6` actually occur (27 rows total) and don't need any
+  special handling beyond resolving to *something* (user decision — not worth engineering
+  around for that volume). `lib/StratCountry.pm` has been patched against `country_map`
+  accordingly — see its Phase 3 entry below.
 
 ## Phase 2: `lib/StratLang.pm`
 `check_language($name, cc => $cc)` returns a class:
@@ -40,13 +62,33 @@ Other decisions:
 lowermost, basal) and fr/de/es/it equivalents and returns the stripped form, for the
 Section 3 both-forms search. Top/Base/Bottom are not included (open question).
 
+**Confirmed: the Section 2/11 Q13 known-suffix list doesn't need building separately —
+it's already the `%LEX` lexicon above.** `suffix_classes()` exposes it as one equivalence
+class per language (each language's `generic` word list, e.g. en's includes "limestone",
+"bed"/"beds" — the plan's own Section 1 examples). Used by `StratStep2`'s fast path; not a
+claim that e.g. "Limestone"/"Sandstone" are synonyms, just the same word pool concept
+grouping is itself partly built from (Section 1), reused here since the fast path only
+ever fires against an already-confirmed sibling with an identical stem.
+
 `lang_profile.pl input.csv --out annotated.csv` gives a per-country summary
 (answers the plan's open Question 10) and a per-row CSV with evidence.
 ## Phase 3 (offline pieces built; LLM/DB orchestration not yet)
 Modules in `lib/`, each with a test in `t/`, all runnable with no network:
 - `StratRank` — `SGp/Gp/SubGp/Fm/Mbr/Bed` -> full names.
-- `StratCountry` — bundled ISO-3166 table (249 codes + `XK`), `country_info`, `country_terms`
-  (name + adjective + alternates, for the hard-filter prompt). Every territory is its own entry.
+- `StratCountry` — bundled table (249 ISO-3166 codes + `XK` + `UK` + `O1`-`O7`, 258 total),
+  `country_info`, `country_terms` (name + adjective + alternates, for the hard-filter
+  prompt). Every territory is its own entry. **Patched (2026-09-24) against the live
+  `pbdb.country_map`**, the real dataset's authoritative `cc` source (see "Input facts"
+  above): reconciled all 256 `country_map` codes/names against the bundled table, added
+  `UK` (mirroring `GB`'s alias set — country_map never uses `GB` at all) and the seven
+  ocean-basin codes, and added `country_map`'s own phrasing as an alternate wherever it
+  differed from an existing entry's name/alternates and wasn't already covered (e.g. `CD`
+  gained "Congo-Kinshasa"; `MF` gained "Saint Martin"; `VA` gained "Holy See") — never as a
+  *replacement* for the curated name/adjective/alternates, since those already favor the
+  literature-common form over `country_map`'s own PBDB-internal phrasing (e.g. `CI`'s
+  existing "Ivory Coast" alternate stayed the primary hint, `country_map`'s "Côte D'Ivoire"
+  wasn't needed as a separate addition). Stayed a static bundled table rather than going
+  DB-backed like `StratIntervalDB`, per explicit user decision.
 - `StratAge` — `age_tier($given_bottom, $given_top, $hit_bottom, $hit_top, period_of => sub)`.
   Defaults chosen where the plan was silent:
   - Era boundaries are provisional constants (66 / 251.9 / 538.8 Ma; a boundary age belongs to
@@ -172,20 +214,164 @@ Modules in `lib/`, each with a test in `t/`, all runnable with no network:
 on :11434, `llama3.1:8b` already pulled) and `paleobiodb-mariadb-1` (:3306, accepting
 connections) both up. No remaining environment blockers for Phase 3's LLM/DB orchestration.
 
+- `StratStep2` — Step 2's misspelling candidate generation (Section 2). Candidate sources,
+  cheapest/most-trusted first: `suffix_fastpath_misspelling` (a CONFIRMED sibling differing
+  by exactly one listed suffix class -- instant, no search; the suffix list is
+  `StratLang::suffix_classes()`, Section 11 Q13 -- see the Phase 2 lexicon note below);
+  every sibling's literal spelling tried as a full search-and-
+  verify candidate (via the same `fetch_hits` + Step 1b retry + `verify_step1` machinery as
+  Step 1, reusing the FAILING name's own given country/rank/age context); then, only if no
+  sibling confirms, `deterministic_candidates` (StratLang's `%GENERIC_TYPO` table and
+  `find_positional_modifier`-stripped form -- free, no LLM); then, only if those also fail,
+  `generate_llm_candidates` (typo/diacritic/word-level, schema-constrained with a Section 7
+  corrective retry). If more than one candidate confirms, `_pick_best_candidate` asks the LLM
+  to choose given rank/age context, with a deterministic tier-then-sibling-preferring fallback
+  if that call never produces a usable answer. Verified live against real search: a deliberate
+  typo ("Hell Creak Formation") generated both "Hells Creak Formation" (which spuriously
+  confirmed against an unrelated "Hells Canyon" mercury paper -- a real `about_this_unit`
+  false positive, see the homonym finding below) and "Hell Creek Formation" (the genuine
+  correction); the tie-break correctly picked the real one over the false positive, a good
+  validation of the multi-candidate design self-correcting a per-hit judgment miss.
+- `StratWrongCountry` — Wrong Country determination (Section 2/Q18-19), consuming
+  `verify_step1`'s `country_mismatch` list (now carries `age_tier`/`rank_stated_in_hit` per
+  entry too, added for this). `cross_border_rescue` is the deterministic, no-LLM check first:
+  does a mismatched hit's country match a concept-group SIBLING's own given country (lenient
+  match via `StratCountry::country_terms`)? If so it's a legitimate cross-border group, not
+  Wrong Country. Otherwise `judge_wrong_country_hit` asks the LLM, per mismatched hit (one
+  format-constrained call, no tool round needed since the age/rank evidence is already
+  attached), whether this is plausibly the SAME real unit (wrong country in the input) or a
+  coincidental homonym -- a judgment distinct from Step 1's `about_this_unit` check, which
+  only established "about a stratigraphic unit with this name," not "the same real-world
+  unit." `determine_wrong_country` aggregates across every mismatched hit, capturing all
+  confirmed countries (Section 11 Q19: always documented when determinable, no bare-flag
+  exception).
+- `compare_models.pl` — standalone (no Claude Code session, no `S2_API_KEY`) model-quality
+  comparison harness a project user can run on their own: `perl -Ilib compare_models.pl
+  [models...]`. Hand-crafted `judge_hit` cases with pass/fail checks: a coincidental-homonym
+  rejection, a country-mismatch recognition, an interval-specificity check.
+- **Performance finding (2026-09-24): this dev box cannot run the full 27,000-name batch in
+  the plan's assumed "hours or days."** Measured on the 4-vCPU, no-GPU host (confirmed no
+  GPU; `nproc`=4; swap was also a factor under concurrent load but the bottleneck is real even
+  with free memory): a single realistic `judge_hit`-scale call (~820 input tokens) took 34.9s
+  on `llama3.2:3b` (prompt-eval ~49 tok/s, generation ~8 tok/s) with a clean, unloaded-memory
+  state -- CPU throughput, not swap, is the ceiling. Each hit needs >=3 LLM round trips (tool
+  round, final content, structured judgment), each reprocessing a growing conversation, so
+  even the optimistic case (most of the 27,000 names resolve on one hit, per the plan's own
+  assumption) is roughly 20-25 days end to end. Tried `llama3.1:8b` (the current default),
+  `llama3.2:3b`, and `llama3.2:1b` head to head (`compare_models.pl` plus ad hoc live tests):
+  none is a real fix -- 1b is only ~2.4x faster and its tool-calling is unreliable (called
+  `lookup_age` with the unit's own name and a garbled non-schema argument in one live test);
+  3b and 8b are comparable in both speed and judgment quality, and **both independently got
+  fooled by the same coincidental-name-similarity homonym** ("Hells Canyon" vs. "Hells Creak")
+  in a live A/B test, so neither is more reliable. Model-size changes alone cannot close a
+  10-50x gap. User is checking into GPU-equipped VM availability as the real fix; until then,
+  options are: accept a multi-week unattended background run (the resumable per-concept-group
+  checkpoint design, Section 4, already supports this), reduce scope to a priority subset, or
+  do software-side trims (shorter prompts, a cheap regex pre-check to skip the tool round
+  entirely when a hit obviously states no age, batching multiple hits per call) for a
+  realistic 30-50% improvement -- not requested yet, so not done.
+
+- `StratSearch` — tiny shared helper factored out of `StratStep2` once
+  `StratPositionalModifier` needed the identical logic: `hits_for_candidate($name,
+  s2_http=>, xdd_http=>, bottom=>, top=>, db=>)` is `fetch_hits` plus, only if that's empty,
+  the Step 1b interval-enriched retry. Anything that needs to search a candidate spelling
+  "the same way Step 1 does" should use this rather than reimplementing the combo.
+- `StratPositionalModifier` — the both-forms search and swapped-prefix check (Section 3).
+  `check_both_forms` first checks the known-exceptions flat file (`load_exceptions`/
+  `save_exceptions`/`add_exception` — JSON, case-insensitive exact-name lookup, starts empty
+  per Section 11 Q11/Q23, grows via `add_to_exceptions` on the result); then searches the
+  GIVEN (prefixed) form and the STRIPPED form via `StratSearch`+`verify_step1`; then, if
+  relevant, a SWAPPED form (Upper<->Lower and language equivalents via a small per-language
+  stem-swap table — Middle/basal have no opposite, so no swap is attempted for those).
+  Decision: swap wins if the given form isn't already a good confirmation (unconfirmed, or
+  confirmed-but-Age-suspect) and the swapped form confirms without that same problem (clean,
+  or no age evidence at all to be suspect about) — deliberately broader than "given form's
+  hit fell in tier 3" per the plan's own wording, since `verify_step1` doesn't distinguish
+  "no hits at all" from "a hit existed but got rejected for age," and both cases are "not
+  already fine" in the same way. Otherwise: given form confirmed -> Valid as-is (flagged
+  `add_to_exceptions`); else stripped form confirmed -> Misspelling; else -> unresolved,
+  falls through to Step 2.
+
+## Phase 4/5: full orchestration (`run_pipeline.pl`) — built and verified live
+The complete pipeline is wired end to end and has been run against real rows from
+`pbdb.strat_names_view` (real search, real `llama3.1:8b` judgment, real MariaDB), including a
+verified resumability round-trip (see below). Rank-word handling matters throughout this
+layer: **input `name` values have rank words stripped** (confirmed directly against real data
+— e.g. `stratn_no=1` is `name='Arqov` `rank='Fm'`, not `"Arqov Formation"`), but the
+literature obviously writes the rank word, so search queries and LLM-facing prompts use
+`StratRank::search_name($name, $rank_full)` ("Hell Creek" + "Formation" -> "Hell Creek
+Formation"), while everything that becomes an OUTPUT field (a corrected spelling, sibling-name
+matching) stays bare, matching the dataset's own convention. Applied inside `StratStep2`
+(candidate search) and `StratPositionalModifier` (full/stripped/swapped-form search) as well
+as the top-level orchestrator — this was a real, retroactively-caught gap: every live test
+before this point had used hand-crafted names that happened to already include a rank word
+("Hell Creek Formation"), masking that the actual pipeline code wasn't adding it.
+- `StratStep1` also gained a `rank_mismatch` capture (mirroring `country_mismatch`): a
+  strict-mode near-miss (country/age fine, hit just states a *different* rank than this row's
+  own) used to be silently discarded via `next`; now it's recorded, since Step 2c's fallback
+  (a multi-rank name where no rank-sibling validates either) needs exactly this evidence to
+  produce its singleton rank correction.
+- `StratReader` — reads `pbdb.strat_names_view` ordered by `stratc_no` (the plan's "pre-sorted
+  by concept group" assumption), loading all rows into memory (small, ~27k). Skips/warns on
+  rows missing name/rank/cc (confirmed exactly one such row in the live data, `stratn_no`
+  13591). Injectable `rows` for tests, live DBI otherwise (`StratIntervalDB`'s connection
+  pattern).
+- `StratGroupReconcile` — Step 2b/2c and the final documentation decision (Section 2/4), a
+  pure function (`reconcile_group`) over one group's buffered raw per-name results, no
+  search/LLM/DB. Per name: `valid` passes through (a soft-mode `rank_correction_candidate`
+  becomes a final corrected rank + citation — the same "one hit is enough" bar already used
+  for validity itself); `wrong_country` is always documented (Q19, no bare-flag exception);
+  `pipeline_error` passes through untouched for Phase 7's manual review; `misspelling` (this
+  row's own search found a different spelling) gets a bare flag if the group has another
+  finally-Valid name, else the captured correction+citation (Q6); `unresolved` tries Step 2b's
+  spelling rescue (closest-matching, **differently-named** Valid sibling — deliberately
+  excludes a same-name-different-rank sibling, which is Step 2c's territory, not Step 2b's;
+  this exact conflation was a real bug caught by a test), then Step 2c's rank rescue
+  (`Invalid rank`, no doc, Q16), then the `rank_mismatch`-evidenced singleton rank-correction
+  fallback, else `Not found`. Closest-sibling picking uses plain Levenshtein distance — caught
+  a real bug here too: naming the function's own args `$a`/`$b` shadowed Perl's magic
+  sort-comparator globals and silently broke its *own* internal `sort { $a <=> $b }`
+  (Perl warns about this; renamed to `$s1`/`$s2`).
+- `StratPipeline` — per-name orchestration (`process_name`) tying the positional-modifier
+  check, Step 1(+1b), Wrong Country, and Step 2 together into the raw result
+  `StratGroupReconcile` consumes; never dies (wraps itself in `eval`, turning any exception —
+  a network failure StratHTTP's retries couldn't recover from, anything unexpected — into
+  `raw_status => 'pipeline_error'` with a `note`, so one name's failure can't abort a
+  27,000-name run). `run_group` is the group-level wiring: determines `rank_mode` per name
+  from the WHOLE group's rows first (a name at >1 distinct rank is `strict` for all its rows,
+  else `soft`) — the one deliberate "look at the group before processing any of it" step,
+  still just buffering one (usually tiny) group's rows, not a second pass over the dataset —
+  then loops `process_name` per row, building each row's `siblings`/`sibling_ccs` and tracking
+  which siblings have already confirmed Valid so far (for Step 2's suffix fast-path only; a
+  sibling not yet reached just doesn't get that shortcut and is still caught correctly by
+  `StratGroupReconcile` afterward).
+- `StratOutput` — incremental CSV writer + checkpoint (Section 11 Q21/Q22). Columns:
+  `stratn_no,name,stratc_no,classification,corrected_name,corrected_rank,age_suspect,
+  wrong_country,bibliographic_reference,notes`. `open_writer` appends and writes the header
+  only for a genuinely fresh/empty file (verified: a second writer opened on a non-empty file
+  does not duplicate the header). Checkpoint is just the last-completed `stratc_no` in a
+  one-line file.
+- `run_pipeline.pl` — the runnable driver: `perl run_pipeline.pl [--out file.csv]
+  [--checkpoint file] [--exceptions file] [--model NAME] [--limit N]
+  [--progress-every N]`. **Verified live, twice in sequence**: first run processed real
+  `stratc_no=1` (`'Arqov`, Israel) end to end (real search, real `llama3.1:8b` judgment) ->
+  classified Valid, correct CSV row written, checkpoint saved as 1; second run (same
+  checkpoint/output files) correctly printed "Resuming after stratc_no=1", skipped straight to
+  `stratc_no=2` (`'Ubeidiya`), appended its row without duplicating the header, and advanced
+  the checkpoint to 2 — the resumability design works as intended.
+
 ## Next steps
-- Step 1's search-and-judge (`StratStep1`) is built, tested, and verified live — see above.
-  `verify_step1` covers: country hard filter, contextual appropriateness, the three-tier age
-  check via `lookup_age`, singleton (soft) vs. multi-rank-row (strict) rank checking, and
-  Section 7's malformed-output retry/pipeline_error handling. `search_with_interval_retry`
-  (`StratStep1b`) can now be given a real `search` callback built from `StratStep1::fetch_hits`
-  + `verify_step1` (currently only exercised with stubs in tests).
-- Not yet built: Wrong Country's actual determination (this row's country vs. a coincidental
-  homonym vs. a legitimate cross-border concept group — `StratStep1::verify_step1` already
-  collects the raw `country_mismatch` evidence a Wrong-Country step would need, but doesn't
-  decide it); the positional-modifier both-forms search and swapped-prefix check
-  (`find_positional_modifier` exists in `StratLang`, but nothing calls it both-forms yet);
-  Step 2's misspelling-candidate generation; the per-concept-group Step 2b/2c reconciliation
-  pass and its resumable-checkpoint output writer. No live orchestration has been run over
-  more than a handful of hand-crafted test names yet — worth trying a batch of real rows from
-  the CSV next, once it's available (see Phase 2 notes below on `lang_profile.pl`).
-- Run `lang_profile.pl` on the real CSV (see Phase 2 notes above).
+- The full pipeline is built, tested (398 tests, `prove -l t/`), and verified live end to end
+  including resumability — see above. It has only been run on 2 real concept groups so far
+  (both simple singletons); a longer real run would exercise multi-row groups, Wrong Country,
+  Step 2 candidate generation, and the positional-modifier path against real data for the
+  first time.
+- Not yet built/decided: the swapped-prefix known-exceptions
+  seed (starts empty by design, Section 11 Q11); Section 9's evaluation loop (sampling +
+  manual review to calibrate thresholds) and Phase 7's manual spot-check pass, both of which
+  need real output to review; the Section 6 model/hardware decision (GPU VM — user is
+  checking on availability) that determines whether a full 27,000-name run is realistic on a
+  useful timescale (see the Performance finding above).
+- Run `lang_profile.pl` on the real CSV (see Phase 2 notes above) — note the real input is now
+  `strat_names_view` directly, not an external CSV; `lang_profile.pl` would need a small
+  update (or a one-off export) to read from the DB the way `StratReader` does, if still wanted.

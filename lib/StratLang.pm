@@ -26,7 +26,7 @@ use utf8;
 use Unicode::Normalize qw(NFD NFC);
 use Exporter 'import';
 
-our @EXPORT_OK = qw(check_language find_positional_modifier fold %GENERIC_TYPO);
+our @EXPORT_OK = qw(check_language find_positional_modifier fold suffix_classes %GENERIC_TYPO);
 our $VERSION   = '0.1';
 
 my %W = (generic => 3, adj => 2, compound => 3, order => 2, func => 1, null => 1);
@@ -158,6 +158,25 @@ my %LEX = (
     func => [qw(di del della delle dei degli)],
   },
 );
+
+# Known-suffix equivalence classes for StratStep2's Section 2 fast path
+# (Section 11 Q13): one class per language, each just that language's `generic`
+# word list above (lithology/rock-type/rank words). Not a claim that e.g.
+# "Limestone" and "Sandstone" are synonyms -- it's the same "known set of
+# interchangeable suffixes" the plan describes concept grouping itself as
+# partly built from (Section 1: spellings "differ only by a known set of
+# interchangeable suffixes, e.g. 'limestone,' 'bed,' 'coal,' 'series'"), so
+# reusing this list for the fast path is consistent with how a sibling ended
+# up in the same concept group in the first place -- and low-risk regardless,
+# since the fast path only ever fires against an already independently-
+# confirmed-Valid sibling with an identical stem (Section 2's "optional
+# shortcut, not something correctness depends on"). Deliberately kept
+# per-language rather than merged: an English/French pair differing by
+# generic word is a translation situation (a different mechanism), not a
+# same-language suffix variant.
+sub suffix_classes {
+  return [ grep { @$_ } map { [ @{ $LEX{$_}{generic} // [] } ] } qw(en fr de es it) ];
+}
 
 # Informal / placeholder names: unlikely to be verifiable in the literature.
 my %INFORMAL = map { $_ => 1 } qw(unnamed unknown indeterminate informal undifferentiated);
