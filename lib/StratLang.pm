@@ -1,4 +1,5 @@
 package StratLang;
+# Written by Claude, under the guidance of Michael McClennen.
 
 # Per-name language check for stratigraphic names (Phase 2).
 #

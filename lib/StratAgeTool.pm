@@ -1,4 +1,5 @@
 package StratAgeTool;
+# Written by Claude, under the guidance of Michael McClennen.
 # Ollama tool-calling contract for `lookup_age` (plan Section 11 Q3), wrapping
 # StratIntervalDB. The LLM identifies which interval a hit's text refers to
 # (language understanding); this tool supplies the real, looked-up numeric range

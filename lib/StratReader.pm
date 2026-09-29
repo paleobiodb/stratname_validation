@@ -1,4 +1,5 @@
 package StratReader;
+# Written by Claude, under the guidance of Michael McClennen.
 # Reads the real input: pbdb.strat_names_view, ordered by stratc_no (Section 4's
 # "single sequential pass" assumption -- the input is pre-sorted by concept group).
 # Small (~27k rows), read-only for this pipeline's purposes, so the whole thing is
@@ -8,25 +9,53 @@ package StratReader;
 use strict; use warnings;
 use DBI;
 use Exporter 'import';
-our @EXPORT_OK = ();
+our @EXPORT_OK = qw(sample_stratc_nos);
+
+sub _connect {
+  my (%o) = @_;
+  return $o{dbh} // DBI->connect(
+    $o{dsn} // sprintf('dbi:MariaDB:database=%s;host=%s;port=%s',
+      $ENV{STRAT_DB_NAME} // 'pbdb', $ENV{STRAT_DB_HOST} // '127.0.0.1', $ENV{STRAT_DB_PORT} // 3306),
+    $o{user} // $ENV{STRAT_DB_USER} // 'pbdbuser',
+    $o{password} // $ENV{STRAT_DB_PASSWORD} // 'floop',
+    { RaiseError => 1, PrintError => 0, AutoCommit => 1 });
+}
+
+# sample_stratc_nos($n, %o) -> arrayref of stratc_no, ~$n per distinct country
+# (fewer if a country has fewer than $n concept groups) -- a stratified
+# evaluation sample (Section 9: "spanning... a spread of countries"). Excludes
+# cc='' (the one known-bad row's artifact -- stratn_no 13591 -- not a real
+# country to sample against).
+sub sample_stratc_nos {
+  my ($n, %o) = @_;
+  my $dbh = _connect(%o);
+  my $rows = $dbh->selectall_arrayref(
+    "SELECT stratc_no FROM (
+       SELECT cc, stratc_no, ROW_NUMBER() OVER (PARTITION BY cc ORDER BY RAND()) AS rn
+       FROM (SELECT DISTINCT stratc_no, cc FROM strat_names_view WHERE cc != '') d
+     ) ranked WHERE rn <= ?", undef, $n);
+  return [ map { $_->[0] } @$rows ];
+}
 
 # new(rows => [ {stratn_no,stratc_no,rank,name,cc,early_age,late_age}, ... ])  -- tests
 # new(dbh => $dbh)  -- inject a live handle
+# new(stratc_nos => [...])  -- restrict to just these concept groups (e.g. from
+#   sample_stratc_nos), for a bounded evaluation run instead of the full table
 # new()             -- connect via STRAT_DB_{HOST,PORT,NAME,USER,PASSWORD}, same
 #   defaults as StratIntervalDB (127.0.0.1:3306/pbdb, pbdbuser/floop)
 sub new {
   my ($class, %o) = @_;
   my $rows = $o{rows};
   unless ($rows) {
-    my $dbh = $o{dbh} // DBI->connect(
-      $o{dsn} // sprintf('dbi:MariaDB:database=%s;host=%s;port=%s',
-        $ENV{STRAT_DB_NAME} // 'pbdb', $ENV{STRAT_DB_HOST} // '127.0.0.1', $ENV{STRAT_DB_PORT} // 3306),
-      $o{user} // $ENV{STRAT_DB_USER} // 'pbdbuser',
-      $o{password} // $ENV{STRAT_DB_PASSWORD} // 'floop',
-      { RaiseError => 1, PrintError => 0, AutoCommit => 1 });
-    $rows = $dbh->selectall_arrayref(
-      'SELECT stratn_no, stratc_no, rank, name, cc, early_age, late_age
-         FROM strat_names_view ORDER BY stratc_no, stratn_no', { Slice => {} });
+    my $dbh = _connect(%o);
+    my $sql = 'SELECT stratn_no, stratc_no, rank, name, cc, early_age, late_age FROM strat_names_view';
+    my @bind;
+    if ($o{stratc_nos} && @{ $o{stratc_nos} }) {
+      $sql .= ' WHERE stratc_no IN (' . join(',', ('?') x @{ $o{stratc_nos} }) . ')';
+      @bind = @{ $o{stratc_nos} };
+    }
+    $sql .= ' ORDER BY stratc_no, stratn_no';
+    $rows = $dbh->selectall_arrayref($sql, { Slice => {} }, @bind);
   }
 
   # One known bad row (stratn_no 13591) has a null name; skip anything missing

@@ -1,4 +1,5 @@
 package StratHTTP;
+# Written by Claude, under the guidance of Michael McClennen.
 # Rate-limited JSON GET client with exponential backoff. One instance per remote
 # service, so each service gets its own pacing (plan Section 4: >=1 s between calls).
 # Transport, sleep and clock are injectable so tests never touch the network.

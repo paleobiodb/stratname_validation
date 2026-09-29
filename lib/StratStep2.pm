@@ -1,4 +1,5 @@
 package StratStep2;
+# Written by Claude, under the guidance of Michael McClennen.
 # Step 2: misspelling candidate generation (plan Section 2), run when Steps 1/1b
 # found nothing for a name. Generates plausible correction candidates and checks
 # each one via the same search-and-judge machinery as Step 1 (including Step 1b's
@@ -30,14 +31,18 @@ our @EXPORT_OK = qw(suffix_fastpath_misspelling deterministic_candidates
 # sibling's spelling if $name and $sibling_name differ by exactly one suffix
 # drawn from the same equivalence class in @suffix_classes (each class an
 # arrayref of interchangeable trailing words/phrases, e.g.
-# ['Limestone','Formation','Fm']), else undef. This list is optional and likely
+# ['Limestone','Formation','Fm']), OR by the adjectival "-an"/"-ian" ending
+# checked by `_adjectival_suffix_match` below (unconditional, independent of
+# @suffix_classes), else undef. The suffix_classes list is optional and likely
 # incomplete (Section 2 / 11 Q13) -- it's purely a fast-path shortcut; a pair
 # whose suffixes aren't listed together simply falls through to the full
 # sibling search-and-verify path, which doesn't depend on this list at all, so
 # an incomplete list only costs speed on the margin, never correctness.
 sub suffix_fastpath_misspelling {
   my ($name, $sibling_name, $classes) = @_;
-  return undef unless $classes && @$classes && defined $name && defined $sibling_name;
+  return undef unless defined $name && defined $sibling_name;
+  return $sibling_name if _adjectival_suffix_match($name, $sibling_name);
+  return undef unless $classes && @$classes;
   for my $class (@$classes) {
     for my $suf1 (@$class) {
       my $stem1 = _strip_suffix($name, $suf1);
@@ -51,6 +56,25 @@ sub suffix_fastpath_misspelling {
     }
   }
   return undef;
+}
+
+# Adjectival "-an"/"-ian" suffix variant check (2026-09-29 user decision):
+# "Aachen"/"Aachenian" -- a name differing from a sibling ONLY by a trailing
+# "-an" or "-ian" grammatical ending, attached directly to the stem (unlike
+# the whole-WORD suffix_classes list above, which needs a preceding space --
+# see `_strip_suffix`) -- is the same underlying unit under two spellings; if
+# one is confirmed, the other is too, rather than being spent on a real search
+# candidate by candidate. Deliberately just this literal concatenation check
+# (no "Italy"/"Italian"-style stem mutation, e.g. a dropped trailing letter)
+# -- only what was actually asked for.
+sub _adjectival_suffix_match {
+  my ($name, $sibling_name) = @_;
+  return 0 unless defined $name && defined $sibling_name && length $name && length $sibling_name;
+  for my $suf (qw(ian an)) {
+    return 1 if lc($sibling_name) eq lc($name) . $suf;
+    return 1 if lc($name) eq lc($sibling_name) . $suf;
+  }
+  return 0;
 }
 
 # Strips $suffix from the end of $str (case-insensitive) if it's there as its
@@ -223,7 +247,9 @@ sub _pick_best_candidate {
 sub _default_hits_for {
   my (%a) = @_;
   return sub { hits_for_candidate($_[0], s2_http => $a{s2_http}, xdd_http => $a{xdd_http},
-                                   bottom => $a{bottom}, top => $a{top}, db => $a{db}) };
+                                   bottom => $a{bottom}, top => $a{top}, db => $a{db},
+                                   stratn_no => $a{stratn_no}, given_name => $a{name},
+                                   country_name => $a{country_name}) };
 }
 
 # $cand is the BARE candidate spelling (matching the dataset's own rank-
@@ -240,7 +266,7 @@ sub _try_candidate {
     name => $search, bottom => $ctx{bottom}, top => $ctx{top}, hits => \@hits,
     ollama => $ctx{ollama}, tools => $ctx{tools}, db => $ctx{db},
     country_name => $ctx{country_name}, country_terms => $ctx{country_terms},
-    rank_full => $ctx{rank_full}, rank_mode => $ctx{rank_mode},
+    rank_full => $ctx{rank_full}, rank_mode => $ctx{rank_mode}, stratn_no => $ctx{stratn_no},
   );
 }
 
@@ -260,7 +286,7 @@ sub _try_candidate {
 sub verify_step2 {
   my (%a) = @_;
   my @siblings = @{ $a{siblings} // [] };
-  my %ctx = map { $_ => $a{$_} } qw(bottom top ollama tools db country_name country_terms rank_full rank_mode);
+  my %ctx = map { $_ => $a{$_} } qw(bottom top ollama tools db country_name country_terms rank_full rank_mode stratn_no);
   $ctx{hits_for} = $a{hits_for} // _default_hits_for(%a);
 
   for my $sib (@siblings) {

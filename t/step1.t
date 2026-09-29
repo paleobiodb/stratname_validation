@@ -1,3 +1,4 @@
+# Written by Claude, under the guidance of Michael McClennen.
 use strict; use warnings;
 use Test::More;
 use FindBin; use lib "$FindBin::Bin/../lib";
@@ -5,7 +6,8 @@ use JSON::PP;
 use StratIntervalDB;
 use StratAgeTool;
 use StratOllama;
-use StratStep1 qw(judge_hit verify_step1);
+use StratHTTP;
+use StratStep1 qw(judge_hit verify_step1 fetch_hits);
 
 my $db    = StratIntervalDB->new(rows => [
   { interval_name => 'Campanian',     bottom_age => 83.6, top_age => 72.2, scale_no => 1 },
@@ -177,6 +179,27 @@ my %ctx = (name => 'Foo Formation', country_name => 'France', country_terms => [
   ok($r->{judged}[0]{judgment}{pipeline_error}, 'the skipped hit is logged with its error');
 }
 
+# verify_step1: EVERY hit's judgment fails (e.g. a sustained API outage --
+# caught live 2026-09-28: the Claude account's credit balance ran out
+# mid-run, so every judge_hit call died with zero token usage, and this
+# silently became "unconfirmed" -> "Not found" instead of pipeline_error).
+# Must die (not return 'unconfirmed'), so the caller's outer eval
+# (StratPipeline) turns it into pipeline_error, distinguishable from a
+# genuine "every hit was judged and none confirmed" result.
+{
+  my $hit2 = { %$hit, title => 'second paper' };
+  my $o = ollama_with(
+    content_resp('x'), content_resp('not json'), content_resp('still not json'),  # hit 1: malformed twice
+    content_resp('y'), content_resp('not json'), content_resp('still not json'),  # hit 2: malformed twice
+  );
+  eval {
+    verify_step1(name => 'Foo Formation', bottom => 90, top => 60, hits => [$hit, $hit2],
+                  ollama => $o, tools => $tools, db => $db,
+                  country_name => 'France', country_terms => ['France'], rank_full => 'Formation');
+  };
+  like($@, qr/every hit's judgment failed/, 'dies rather than returning a silent unconfirmed');
+}
+
 # verify_step1: nothing confirms at all -> unconfirmed, empty country_mismatch
 {
   my $o = ollama_with(content_resp('unrelated'), judgment_resp(about_this_unit => JSON::PP::false));
@@ -194,6 +217,106 @@ my %ctx = (name => 'Foo Formation', country_name => 'France', country_terms => [
                         ollama => $o, tools => $tools, db => $db,
                         country_name => 'France', country_terms => ['France'], rank_full => 'Formation');
   is($r->{status}, 'unconfirmed', 'insufficient-context hit does not confirm');
+}
+
+sub s2_returning   { my (@data) = @_; StratHTTP->new(sleep => sub {}, transport => sub {
+  { status => 200, content => JSON::PP::encode_json({ data => \@data }) } }) }
+sub xdd_returning  { my (@data) = @_; StratHTTP->new(sleep => sub {}, transport => sub {
+  { status => 200, content => JSON::PP::encode_json({ success => { data => \@data } }) } }) }
+sub down_http { StratHTTP->new(max_retries => 0, sleep => sub {}, transport => sub { { status => 429 } }) }
+
+# fetch_hits: one source failing is tolerated when the OTHER still finds
+# real hits -- a single name's search shouldn't abort a 27,000-name batch run
+# over a one-source hiccup as long as the result is trustworthy.
+{
+  my $s2_ok = s2_returning({ title => 'A paper', paperId => 'p1' });
+  my @hits;
+  eval { @hits = fetch_hits('Foo Formation', $s2_ok, down_http()) };
+  is($@, '', 'fetch_hits does not die when only one source fails but hits were still found');
+  is(scalar(@hits), 1, 'the surviving source\'s hit is still returned');
+  is($hits[0]{source}, 's2');
+}
+
+# fetch_hits: a genuine zero-hit result -- BOTH sources ran successfully and
+# neither found anything -- is trustworthy and does not die.
+{
+  my @hits;
+  eval { @hits = fetch_hits('Foo Formation', s2_returning(), xdd_returning()) };
+  is($@, '', 'fetch_hits does not die on a genuine zero-hit result');
+  is(scalar(@hits), 0);
+}
+
+# fetch_hits: no hits AND at least one source failed must NOT look like a
+# genuine zero-hit result, even if the OTHER source ran fine and just didn't
+# find anything -- a failed source might well have had the confirming hit,
+# so this isn't trustworthy as "searched and found nothing." Dies, so a
+# caller's outer eval (StratPipeline) turns it into pipeline_error rather
+# than a silent, wrong "Not found" (the real bug hit live during a sustained
+# S2 429 outage, 2026-09-28: caught because it produced empty-result rows
+# indistinguishable from real "Not found" classifications).
+{
+  my @hits;
+  eval { @hits = fetch_hits('Foo Formation', down_http(), xdd_returning()) };
+  like($@, qr/no hits.*at least one search source failed/,
+    'fetch_hits dies on empty results with one source down, even though the other ran clean');
+}
+
+# fetch_hits: BOTH sources failing (and therefore no hits) is the other case
+# that must not look like a genuine zero-hit result.
+{
+  my @hits;
+  eval { @hits = fetch_hits('Foo Formation', down_http(), down_http()) };
+  like($@, qr/no hits.*at least one search source failed/, 'fetch_hits dies when every source fails');
+}
+
+# fetch_hits: logs exactly one line per call (S2 and xDD are always queried
+# with the identical term here, so one line covers both queries), recording
+# stratn_no, the row's given name, and the actual search term used.
+{
+  my $captured = '';
+  {
+    open(local *STDERR, '>', \$captured) or die "can't redirect STDERR: $!";
+    fetch_hits('Hell Creek Formation Maastrichtian', s2_returning(), xdd_returning(),
+      stratn_no => 42, given_name => 'Hell Creek Formation');
+  }
+  my @lines = grep { /^QUERY/ } split /\n/, $captured;
+  is(scalar(@lines), 1, 'exactly one QUERY log line per fetch_hits call');
+  like($lines[0], qr/stratn_no=42/, 'log line records stratn_no');
+  like($lines[0], qr/name="Hell Creek Formation"/, 'log line records the given name');
+  like($lines[0], qr/terms="Hell Creek Formation Maastrichtian"/, 'log line records the actual search term');
+}
+
+# fetch_hits: stratn_no/given_name are optional -- falls back to '' / the
+# term itself, so a direct call (e.g. from a test) doesn't need to supply them.
+{
+  my $captured = '';
+  {
+    open(local *STDERR, '>', \$captured) or die "can't redirect STDERR: $!";
+    fetch_hits('Foo Formation', s2_returning(), xdd_returning());
+  }
+  like($captured, qr/QUERY stratn_no= name="Foo Formation" terms="Foo Formation"/,
+    'missing stratn_no/given_name default to blank/the term itself');
+}
+
+# fetch_hits: extra_terms (country name, age interval) are passed through to
+# BOTH sources and appear in the log line, space-joined after the base term.
+{
+  my ($s2_url, $xdd_url);
+  my $s2 = StratHTTP->new(sleep => sub {}, transport => sub { $s2_url = $_[0];
+    { status => 200, content => JSON::PP::encode_json({ data => [] }) } });
+  my $xdd = StratHTTP->new(sleep => sub {}, transport => sub { $xdd_url = $_[0];
+    { status => 200, content => JSON::PP::encode_json({ success => { data => [] } }) } });
+  my $captured = '';
+  {
+    open(local *STDERR, '>', \$captured) or die "can't redirect STDERR: $!";
+    fetch_hits('Hell Creek Formation', $s2, $xdd, extra_terms => ['United States', 'Maastrichtian']);
+  }
+  like($captured, qr/terms="Hell Creek Formation United States Maastrichtian"/,
+    'log line includes extra_terms after the base term');
+  like($s2_url, qr/fossils.*United\+States.*Maastrichtian|fossils.*United%20States.*Maastrichtian/,
+    'extra_terms reach the real s2_search call');
+  like($xdd_url, qr/fossils.*United\+States.*Maastrichtian|fossils.*United%20States.*Maastrichtian/,
+    'extra_terms reach the real xdd_snippets call');
 }
 
 done_testing;

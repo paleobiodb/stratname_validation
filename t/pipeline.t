@@ -1,3 +1,4 @@
+# Written by Claude, under the guidance of Michael McClennen.
 use strict; use warnings;
 use Test::More;
 use FindBin; use lib "$FindBin::Bin/../lib";
@@ -168,6 +169,16 @@ my %base_row = (stratn_no => 1, rank => 'Fm', cc => 'FR', early_age => 90, late_
   is($seen_args[0]{ollama}, 'OLLAMA');
   is($seen_args[0]{db}, 'DB');
   ok(!exists $seen_args[0]{process_name}, 'the override key itself is not leaked into process_name args');
+}
+
+# run_group times each process_name call and records it on the raw result
+# (StratOutput's elapsed_seconds column)
+{
+  my @rows = ({ stratn_no => 1, rank => 'Fm', name => 'Alpha', cc => 'FR', early_age => 90, late_age => 60 });
+  my $stub = sub { select(undef, undef, undef, 0.05); return { stratn_no => 1, raw_status => 'unresolved' }; };
+  my $raw = run_group(\@rows, process_name => $stub);
+  ok($raw->[0]{elapsed_seconds} >= 0.05, 'elapsed_seconds reflects the actual call duration')
+    or diag "got: $raw->[0]{elapsed_seconds}";
 }
 
 done_testing;

@@ -1,4 +1,5 @@
 package StratOutput;
+# Written by Claude, under the guidance of Michael McClennen.
 # Incremental CSV output writer + resumability checkpoint (plan Section 4 /
 # Section 11 Q21-22): after each concept group's Step 2b/2c reconciliation
 # (StratGroupReconcile), its finalized rows are appended to the output CSV and
@@ -7,15 +8,19 @@ package StratOutput;
 use strict; use warnings;
 use Text::CSV;
 use Exporter 'import';
-our @EXPORT_OK = qw(open_writer write_group format_reference load_checkpoint save_checkpoint);
+our @EXPORT_OK = qw(open_writer write_group format_reference load_checkpoint save_checkpoint
+                     pipeline_error_groups purge_group);
 
 # Output columns (Section 11 Q21: "at minimum stratn_no and name", the rest
 # "TBD" -- this is that decision): stratn_no/name mirror the input's own
 # identifiers so rows can be matched back; the rest cover the five-way
 # classification's evidence -- correction target and rank are populated only
 # when the documentation rules (Section 2b/Q6/Q16/Q19) actually call for them.
+# elapsed_seconds is StratPipeline::run_group's own per-name timing (wall-clock
+# seconds for that one process_name call) -- not part of the plan's schema,
+# added for operational visibility into where the pipeline's time actually goes.
 my @COLUMNS = qw(stratn_no name stratc_no classification corrected_name corrected_rank
-                  age_suspect wrong_country bibliographic_reference notes);
+                  age_suspect wrong_country bibliographic_reference notes elapsed_seconds);
 
 # open_writer($path) -> { fh, csv }, appending. Writes the header only for a
 # genuinely fresh (missing or empty) file, so a resumed run doesn't duplicate it.
@@ -52,6 +57,7 @@ sub write_group {
       ($r->{final_wrong_country} ? join(';', @{ $r->{final_wrong_country} }) : ''),
       format_reference($r->{final_bibliographic_reference}),
       $r->{note} // '',
+      $r->{elapsed_seconds} // '',
     ]);
   }
   $writer->{fh}->flush;
@@ -75,6 +81,43 @@ sub save_checkpoint {
   open my $fh, '>', $path or die "can't write $path: $!\n";
   print $fh "$stratc_no\n";
   close $fh;
+}
+
+# pipeline_error_groups($path) -> sorted list of distinct stratc_no that have
+# at least one classification=pipeline_error row in an existing output CSV
+# (run_pipeline.pl's --retry-errors: Section 7's "never a silent real
+# classification" failures, worth automatically reprocessing).
+sub pipeline_error_groups {
+  my ($path) = @_;
+  my $csv = Text::CSV->new({ binary => 1 });
+  open my $fh, '<:encoding(UTF-8)', $path or die "can't read $path: $!\n";
+  my $header = $csv->getline($fh);
+  $csv->column_names(@$header);
+  my %groups;
+  while (my $row = $csv->getline_hr($fh)) {
+    $groups{ $row->{stratc_no} } = 1 if ($row->{classification} // '') eq 'pipeline_error';
+  }
+  close $fh;
+  return sort { $a <=> $b } keys %groups;
+}
+
+# purge_group($path, $stratc_no) -- rewrites $path with every row for
+# $stratc_no removed (header and all other rows kept), so a caller can then
+# append that group's freshly reprocessed rows without duplicating it.
+sub purge_group {
+  my ($path, $stratc_no) = @_;
+  my $csv = Text::CSV->new({ binary => 1, eol => "\n" });
+  open my $fh, '<:encoding(UTF-8)', $path or die "can't read $path: $!\n";
+  my $header = $csv->getline($fh);
+  my ($idx) = grep { $header->[$_] eq 'stratc_no' } 0 .. $#$header;
+  my @keep = ($header);
+  while (my $row = $csv->getline($fh)) {
+    push @keep, $row unless $row->[$idx] eq $stratc_no;
+  }
+  close $fh;
+  open my $ofh, '>:encoding(UTF-8)', $path or die "can't write $path: $!\n";
+  $csv->print($ofh, $_) for @keep;
+  close $ofh;
 }
 
 1;

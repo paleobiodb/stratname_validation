@@ -1,4 +1,5 @@
 package StratWrongCountry;
+# Written by Claude, under the guidance of Michael McClennen.
 # Wrong Country determination (plan Section 2 / Section 11 Q18-19). Runs once
 # Step 1 (and, by the caller, Step 1b's retry) have been tried and produced
 # country-mismatched hits but no country-matching confirmation -- i.e. against

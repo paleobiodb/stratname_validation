@@ -1,4 +1,5 @@
 package StratStep1;
+# Written by Claude, under the guidance of Michael McClennen.
 # Step 1: direct literature search-and-judge (plan Section 2 / Section 8).
 # fetch_hits() runs the Semantic Scholar + xDD search; judge_hit() has the LLM
 # read one hit and decide contextual appropriateness, the country hard filter,
@@ -32,17 +33,54 @@ my $JUDGE_SCHEMA = {
                    rank_stated_in_hit notes)],
 };
 
-# fetch_hits($name, $s2_http, $xdd_http, s2_limit => 5, xdd_limit => 5) -> list of
-# normalized hits (StratSources shape), Semantic Scholar first, then xDD. A
-# failure on one source is logged (warn) and doesn't stop the other from being
-# tried -- a single name's search shouldn't abort a 27,000-name batch run.
+# fetch_hits($name, $s2_http, $xdd_http, s2_limit => 5, xdd_limit => 5,
+#   stratn_no => $stratn_no, given_name => $given_name, extra_terms => [...]) ->
+# list of normalized hits (StratSources shape), Semantic Scholar first, then
+# xDD. `extra_terms` (e.g. country name, age interval -- built by
+# StratSearch::hits_for_candidate) is passed straight through to both sources,
+# which append it (plus their own standing "fossils" term) as extra unquoted
+# keywords alongside the phrase-quoted name -- see StratSources for why.
+# Logs one line to STDERR per call recording stratn_no, the row's given name,
+# and the actual search term(s) used, including any extra_terms (S2 and xDD
+# are always queried with the identical terms here, so one line covers both --
+# per the user's own framing, 2026-09-28: "if the same terms are used to query
+# both sources, only one line need be written"). `stratn_no`/`given_name` are
+# optional (default to ''/the term itself) so direct/test callers that don't
+# care about the log don't need to supply them. The standing "fossils" term
+# itself is NOT repeated in the log line (same constant on every single call,
+# not name-specific information worth logging).
+# A failure on just ONE source is logged (warn) and doesn't stop the other from
+# being tried -- a single name's search shouldn't abort a 27,000-name batch
+# run over a one-source hiccup, AS LONG AS it still comes back with real hits.
+# But an EMPTY result while at least one source failed (e.g. a sustained S2
+# rate-limit outage exhausting StratHTTP's own retries) is NOT a legitimate
+# "found nothing" result and must not be treated as one -- a failed source
+# might well have had the hit that would have confirmed this name, so "no
+# hits AND a source is down" isn't trustworthy as a genuine zero-hit search
+# the way "no hits AND both sources actually ran" is. Silently returning an
+# empty list here previously caused a run to misclassify every affected name
+# as "Not found" instead of pipeline_error (caught live 2026-09-28: 171 names
+# across 150 groups, stratc_no 6984-16939, all "Not found" with zero LLM
+# calls, during a sustained S2 429 outage). Dies instead in that case, so
+# this propagates through judge_hit/verify_step1 to StratPipeline's outer
+# eval and becomes pipeline_error (Section 7: never a silent real
+# classification). A genuine zero-hit result (both sources ran fine, neither
+# found anything) still returns an empty list, same as before.
 sub fetch_hits {
   my ($name, $s2_http, $xdd_http, %o) = @_;
-  my @hits;
-  push @hits, eval { StratSources::s2_search($s2_http, $name, limit => $o{s2_limit} // 5) };
-  warn "s2_search('$name') failed: $@" if $@;
-  push @hits, eval { StratSources::xdd_snippets($xdd_http, $name, limit => $o{xdd_limit} // 5) };
-  warn "xdd_snippets('$name') failed: $@" if $@;
+  my $stratn_no   = $o{stratn_no} // '';
+  my $given_name  = $o{given_name} // $name;
+  my @extra_terms = @{ $o{extra_terms} || [] };
+  my $logged_terms = join(' ', $name, @extra_terms);
+  print STDERR "QUERY stratn_no=$stratn_no name=\"$given_name\" terms=\"$logged_terms\"\n";
+  my (@hits, $s2_ok, $xdd_ok);
+  my @s2 = eval { StratSources::s2_search($s2_http, $name, limit => $o{s2_limit} // 5, extra_terms => \@extra_terms) };
+  if ($@) { warn "s2_search('$name') failed: $@" } else { $s2_ok = 1; push @hits, @s2 }
+  my @xdd = eval { StratSources::xdd_snippets($xdd_http, $name, limit => $o{xdd_limit} // 5, extra_terms => \@extra_terms) };
+  if ($@) { warn "xdd_snippets('$name') failed: $@" } else { $xdd_ok = 1; push @hits, @xdd }
+  die "no hits for '$name' but at least one search source failed -- not a genuine "
+    . "zero-hit result\n"
+    unless @hits || ($s2_ok && $xdd_ok);
   return @hits;
 }
 
@@ -193,7 +231,8 @@ sub _age_tier {
 # verify_step1(name, cc, rank, bottom, top, hits, ollama, tools, db,
 #   rank_mode => 'soft'|'strict' (default 'soft'; 'strict' is the multi-rank-row
 #     case, Section 2 Step 1: a hit must attest this row's *exact* rank, not
-#     just the name generally), max_hits => 8, country_name, country_terms)
+#     just the name generally), max_hits => 8, country_name, country_terms,
+#   stratn_no => $stratn_no)
 # -> { status => 'valid', hit, age_tier, age_suspect, rank_stated_in_hit,
 #      rank_correction_candidate, judged }
 #    | { status => 'unconfirmed', country_mismatch => [...], judged => [...] }
@@ -202,14 +241,26 @@ sub _age_tier {
 # -- one verified hit is sufficient (Section 8). A country-mismatched but
 # otherwise context-appropriate hit doesn't stop the search (a country-matching
 # hit might still turn up), but is collected for a later step to judge Wrong
+sub _log_judged {
+  my ($stratn_no, $name, $judged, $status) = @_;
+  print STDERR "JUDGE stratn_no=$stratn_no name=\"$name\" hits_judged="
+    . scalar(@$judged) . " status=$status\n";
+}
+
 # Country vs. a coincidental homonym (that judgment, and the Step 1b retry
 # before giving up, are out of this module's scope).
+# Logs one JUDGE line to STDERR per call recording stratn_no (optional, blank
+# if not given), the row's given name, how many hits were actually judged
+# (i.e. how many judge_hit calls this invocation made -- the real cost driver,
+# per the 2026-09-29 investigation into where LLM call volume goes), and the
+# final status.
 sub verify_step1 {
   my (%a) = @_;
   my ($name, $bottom, $top, $hits, $ollama, $tools, $db) =
     @a{qw(name bottom top hits ollama tools db)};
-  my $rank_mode = $a{rank_mode} // 'soft';
-  my $max_hits  = $a{max_hits} // 8;
+  my $rank_mode  = $a{rank_mode} // 'soft';
+  my $max_hits   = $a{max_hits} // 8;
+  my $stratn_no  = $a{stratn_no} // '';
 
   my @country_mismatch;
   my @rank_mismatch;
@@ -243,6 +294,7 @@ sub verify_step1 {
       }
       my $rank_diff = defined $a{rank_full} && length($j->{rank_stated_in_hit} // '')
                     && lc($j->{rank_stated_in_hit}) ne lc($a{rank_full});
+      _log_judged($stratn_no, $name, \@judged, 'valid');
       return {
         status                    => 'valid',
         hit                       => $hit,
@@ -275,6 +327,25 @@ sub verify_step1 {
         age_tier => $tr->{tier}, rank_stated_in_hit => $j->{rank_stated_in_hit} };
     }
   }
+  # If there WERE hits to look at but EVERY one failed to judge (e.g. a
+  # sustained LLM/API outage -- caught live 2026-09-28: the account's Claude
+  # credit balance ran out mid-run, so every judge_hit call died immediately
+  # with a 400 from the API), that is NOT a genuine "looked at every hit and
+  # none of them confirmed" result -- the judgment simply never happened, for
+  # every hit, the same reason fetch_hits' "no hits AND a source failed" case
+  # isn't trustworthy as a real zero-hit search. Silently falling through to
+  # 'unconfirmed' here previously caused a run to misclassify every affected
+  # name as "Not found" instead of pipeline_error, with zero token usage the
+  # only symptom. Dies instead (matching fetch_hits' own convention), so this
+  # propagates to StratPipeline's outer eval and becomes pipeline_error. A
+  # partial failure (SOME hits judged fine, at least one genuinely didn't
+  # confirm) is unaffected -- that's still a trustworthy 'unconfirmed'.
+  if (@judged && !grep { !$_->{judgment}{pipeline_error} } @judged) {
+    _log_judged($stratn_no, $name, \@judged, 'pipeline_error');
+    die "every hit's judgment failed for '$name' (" . scalar(@judged) . " hit(s)) -- "
+      . "not a genuine unconfirmed result: " . ($judged[0]{judgment}{pipeline_error} // '?') . "\n";
+  }
+  _log_judged($stratn_no, $name, \@judged, 'unconfirmed');
   return { status => 'unconfirmed', country_mismatch => \@country_mismatch,
            rank_mismatch => \@rank_mismatch, judged => \@judged };
 }

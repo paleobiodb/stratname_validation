@@ -1,9 +1,11 @@
+# Written by Claude, under the guidance of Michael McClennen.
 use strict; use warnings;
 use Test::More;
 use FindBin; use lib "$FindBin::Bin/../lib";
 use File::Temp qw(tempfile tempdir);
 use Text::CSV;
-use StratOutput qw(open_writer write_group format_reference load_checkpoint save_checkpoint);
+use StratOutput qw(open_writer write_group format_reference load_checkpoint save_checkpoint
+                    pipeline_error_groups purge_group);
 
 # --- format_reference ---------------------------------------------------------
 is(format_reference(undef), '', 'no hit -> empty string');
@@ -30,12 +32,14 @@ is(format_reference({}), '', 'no populated fields -> empty string');
 
   my $w = open_writer($path);
   write_group($w, 5, [
-    { stratn_no => 1, name => 'Foo Formation', final_classification => 'Valid', age_suspect => 0 },
+    { stratn_no => 1, name => 'Foo Formation', final_classification => 'Valid', age_suspect => 0,
+      elapsed_seconds => '12.3' },
     { stratn_no => 2, name => 'Fooo Formation', final_classification => 'Misspelling',
-      age_suspect => 0 },   # bare flag: sibling covers it, no corrected_name
+      age_suspect => 0, elapsed_seconds => '45.6' },   # bare flag: sibling covers it, no corrected_name
     { stratn_no => 3, name => 'Bar Formation', final_classification => 'Misspelling',
       final_corrected_name => 'Baz Formation',
-      final_bibliographic_reference => { title => 'The real paper', year => 2019 } },
+      final_bibliographic_reference => { title => 'The real paper', year => 2019 },
+      elapsed_seconds => '78.9' },
   ]);
   close $w->{fh};
 
@@ -43,14 +47,17 @@ is(format_reference({}), '', 'no populated fields -> empty string');
   open my $fh, '<:encoding(UTF-8)', $path or die $!;
   my $header = $csv->getline($fh);
   is_deeply($header, [qw(stratn_no name stratc_no classification corrected_name corrected_rank
-                          age_suspect wrong_country bibliographic_reference notes)], 'header written once');
+                          age_suspect wrong_country bibliographic_reference notes elapsed_seconds)],
+    'header written once');
   my $row1 = $csv->getline($fh);
-  is_deeply($row1, [1, 'Foo Formation', 5, 'Valid', '', '', 0, '', '', ''], 'Valid row');
+  is_deeply($row1, [1, 'Foo Formation', 5, 'Valid', '', '', 0, '', '', '', '12.3'], 'Valid row');
   my $row2 = $csv->getline($fh);
   is($row2->[3], 'Misspelling'); is($row2->[4], '', 'bare flag: no corrected_name');
+  is($row2->[10], '45.6', 'elapsed_seconds recorded per row');
   my $row3 = $csv->getline($fh);
   is($row3->[4], 'Baz Formation', 'singleton misspelling: corrected_name present');
   is($row3->[8], 'The real paper; 2019', 'citation formatted');
+  is($row3->[10], '78.9');
   ok(!$csv->getline($fh), 'exactly three data rows');
   close $fh;
 
@@ -63,6 +70,36 @@ is(format_reference({}), '', 'no populated fields -> empty string');
   close $fh;
   is(scalar(grep { /^stratn_no,/ } @lines), 1, 'header appears exactly once across two writer opens');
   is(scalar @lines, 5, '1 header + 4 data rows total');
+}
+
+# --- pipeline_error_groups / purge_group ---------------------------------
+{
+  my $dir = tempdir(CLEANUP => 1);
+  my $path = "$dir/output.csv";
+  my $w = open_writer($path);
+  write_group($w, 5, [
+    { stratn_no => 1, name => 'Foo Formation', final_classification => 'Valid' },
+    { stratn_no => 2, name => 'Bar Formation', final_classification => 'pipeline_error' },
+  ]);
+  write_group($w, 6, [
+    { stratn_no => 3, name => 'Baz Formation', final_classification => 'Not found' },
+  ]);
+  write_group($w, 7, [
+    { stratn_no => 4, name => 'Qux Formation', final_classification => 'pipeline_error' },
+  ]);
+  close $w->{fh};
+
+  is_deeply([pipeline_error_groups($path)], [5, 7], 'finds every distinct group with a pipeline_error row');
+
+  purge_group($path, 5);
+  my $csv = Text::CSV->new({ binary => 1 });
+  open my $fh, '<:encoding(UTF-8)', $path or die $!;
+  my $header = $csv->getline($fh);
+  my @rows; while (my $r = $csv->getline($fh)) { push @rows, $r }
+  close $fh;
+  is(scalar(@rows), 2, 'purge_group removes only the target group\'s rows');
+  is_deeply([sort map { $_->[2] } @rows], [6, 7], 'the other groups\' rows survive untouched');
+  is_deeply([pipeline_error_groups($path)], [7], 'purged group no longer shows up as an error group');
 }
 
 done_testing;

@@ -1,4 +1,5 @@
 package StratIntervalDB;
+# Written by Claude, under the guidance of Michael McClennen.
 # The interval-age lookup table (plan Section 11 Q3): ~1,769 rows of
 # (interval_name, bottom_age, top_age) live in MariaDB as pbdb.interval_data
 # (columns are actually early_age/late_age there, same bottom/top semantics as the
@@ -24,6 +25,24 @@ our @EXPORT_OK = ();
 my @CHRONOSTRAT_RANKS = qw(eon/eonothem era/erathem period/system subperiod/system
                             epoch/series subepoch/series age/stage subage/stage);
 
+# **scale_no=1 only (2026-09-29 user correction):** interval_data also holds
+# regional/local correlation scales (South American SALMA land-mammal ages,
+# European "MN" biozones, etc.) that pass the CHRONOSTRAT_RANKS filter above
+# (they're legitimately ranked age/stage-equivalent) but are NOT the
+# International Chronostratigraphic Timescale -- only scale_no=1 is. These
+# regional names were showing up as WRONG interval-enrichment search terms
+# (e.g. "MN 1", "Friasian", "Vorohuean", "Riochican", "Stephanian B" picked as
+# the "narrowest overlapping interval" for `StratSearch`'s term ladder /
+# `StratStep1b`'s retry sweep), the same "crowds out the real stage name by
+# having a narrow span" failure mode as the chron/zone case above, just from a
+# scale that DOES have a `scales` row to join against. Restricted at the SQL
+# level so `lookup_age`/`period_of`/`overlapping_intervals` are all
+# consistently ICS-only; a model's real-text `lookup_age` tool call for a
+# genuinely-cited regional term (e.g. a paper that actually says "Friasian")
+# will now correctly miss (`found=>0`) rather than resolve to a numeric range
+# from a non-standard scale -- StratAgeTool already treats a miss as a clean,
+# non-fatal result (Section 7), so this doesn't introduce a new failure mode.
+
 # new(rows => [ {interval_name,bottom_age,top_age,scale_no}, ... ])  -- inject rows (tests)
 # new(dbh => $dbh)                                                   -- inject a live handle
 # new()  -- connect via DBI using STRAT_DB_{HOST,PORT,NAME,USER,PASSWORD} env vars,
@@ -45,7 +64,7 @@ sub new {
     $rows = $dbh->selectall_arrayref(
       "SELECT d.interval_name, d.early_age AS bottom_age, d.late_age AS top_age, d.scale_no
          FROM interval_data d JOIN scales s USING (scale_no)
-         WHERE s.scale_rank IN ($ranks)", { Slice => {} }, @CHRONOSTRAT_RANKS);
+         WHERE s.scale_rank IN ($ranks) AND d.scale_no = 1", { Slice => {} }, @CHRONOSTRAT_RANKS);
   }
   return bless { rows => $rows }, $class;
 }

@@ -1,4 +1,5 @@
 package StratGroupReconcile;
+# Written by Claude, under the guidance of Michael McClennen.
 # Step 2b/2c: concept-group fallback and the final documentation decision
 # (plan Section 2 / Section 4), run once every member of a concept group has
 # been independently processed. A pure function over one group's buffered raw

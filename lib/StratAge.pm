@@ -1,4 +1,5 @@
 package StratAge;
+# Written by Claude, under the guidance of Michael McClennen.
 # Three-tier age comparison (plan Section 2 / Q4). Pure code, no LLM.
 #   1 = both bounds close      -> Valid, clean
 #   2 = otherwise              -> Valid, "Age suspect"

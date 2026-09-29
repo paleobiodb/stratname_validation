@@ -1,3 +1,10 @@
 ._*
 .claude/
 config.yml
+
+# run_pipeline.pl output/state -- generated data, not source
+strat_output.csv
+strat_checkpoint.txt
+strat_exceptions.json
+strat_sample.json
+sample_run_*

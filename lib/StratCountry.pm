@@ -1,4 +1,5 @@
 package StratCountry;
+# Written by Claude, under the guidance of Michael McClennen.
 # Static ISO-3166-1-ish table: code -> formal name, adjectival form, alternate names.
 # Every code is its own "country" (GL is not folded into DK, etc.), per the plan.
 # Patched (2026-09-24) against the live `pbdb.country_map` table -- the actual

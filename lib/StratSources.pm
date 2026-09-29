@@ -1,4 +1,5 @@
 package StratSources;
+# Written by Claude, under the guidance of Michael McClennen.
 # Semantic Scholar and xDD search clients. Each returns a list of normalized hit
 # hashes: { source, title, text (snippets or abstract), authors, venue, year, doi, url }.
 use strict; use warnings;
@@ -21,10 +22,19 @@ sub s2_client {
 }
 sub xdd_client { return StratHTTP->new(@_) }
 
-# Phrase search of title/abstract. The name is quoted so multi-word names match as a phrase.
+# Phrase search of title/abstract. The name is quoted so multi-word names match as a
+# phrase; "fossils" plus any `extra_terms` (e.g. country name, age interval --
+# StratSearch::hits_for_candidate builds this list) are added as separate,
+# unquoted terms, not inside the phrase -- these are all units fossils were
+# found in, so "fossils" should appear in almost every genuinely relevant
+# paper's abstract, and the extra terms narrow results further (2026-09-28 user
+# decision). Neither source requires every query word to be present (both rank
+# on term overlap), so this only narrows/ranks results, never strictly excludes
+# a hit merely for omitting one of these words.
 sub s2_search {
   my ($http, $query, %o) = @_;
-  my $url = "$S2?" . _qs([query => qq("$query")], [limit => $o{limit} // 10],
+  my $extra = join(' ', 'fossils', @{ $o{extra_terms} || [] });
+  my $url = "$S2?" . _qs([query => qq("$query" $extra)], [limit => $o{limit} // 10],
                          [fields => 'title,abstract,year,venue,externalIds,authors']);
   my $d = $http->get_json($url);
   return map {
@@ -40,9 +50,11 @@ sub s2_search {
 }
 
 # Full-text snippet search. `text` is the highlighted snippets joined by newlines.
+# "fossils" plus any `extra_terms` are appended for the same reason as s2_search above.
 sub xdd_snippets {
   my ($http, $term, %o) = @_;
-  my $url = "$XDD?" . _qs([term => $term], [clean => 'true'], [article_limit => $o{limit} // 10]);
+  my $extra = join(' ', 'fossils', @{ $o{extra_terms} || [] });
+  my $url = "$XDD?" . _qs([term => "$term $extra"], [clean => 'true'], [article_limit => $o{limit} // 10]);
   my $d = $http->get_json($url);
   my $data = ($d->{success} || {})->{data} || [];
   return map {

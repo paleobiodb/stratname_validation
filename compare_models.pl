@@ -1,4 +1,5 @@
 #!/usr/bin/env perl
+# Written by Claude, under the guidance of Michael McClennen.
 # Standalone model-quality comparison harness (plan Section 6: "worth a quick
 # empirical check... to confirm the larger model's answers are noticeably more
 # reliable before fully committing"). Runs a handful of hand-crafted, tricky

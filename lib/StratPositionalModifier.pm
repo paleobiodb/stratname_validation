@@ -1,4 +1,5 @@
 package StratPositionalModifier;
+# Written by Claude, under the guidance of Michael McClennen.
 # Positional-modifier both-forms search (plan Section 3): for a name starting
 # with (or containing) "Upper"/"Middle"/"Lower" or a language equivalent, the
 # prefix is usually not part of the formal name (Misspelling, stripped form is
@@ -97,9 +98,10 @@ sub _verify {
   my @hits = $ctx{hits_for}
     ? $ctx{hits_for}->($search)
     : hits_for_candidate($search, s2_http => $ctx{s2_http}, xdd_http => $ctx{xdd_http},
-        bottom => $ctx{bottom}, top => $ctx{top}, db => $ctx{db});
+        bottom => $ctx{bottom}, top => $ctx{top}, db => $ctx{db},
+        stratn_no => $ctx{stratn_no}, given_name => $ctx{name}, country_name => $ctx{country_name});
   return verify_step1(name => $search, hits => \@hits,
-    map { $_ => $ctx{$_} } qw(bottom top ollama tools db country_name country_terms rank_full rank_mode));
+    map { $_ => $ctx{$_} } qw(bottom top ollama tools db country_name country_terms rank_full rank_mode stratn_no));
 }
 
 # check_both_forms(name, cc, lang, bottom, top, country_name, country_terms,

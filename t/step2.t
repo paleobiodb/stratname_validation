@@ -1,3 +1,4 @@
+# Written by Claude, under the guidance of Michael McClennen.
 use strict; use warnings;
 use Test::More;
 use FindBin; use lib "$FindBin::Bin/../lib";
@@ -51,6 +52,20 @@ my %base_ctx = (name => 'Foo Formation', cc => 'FR', bottom => 90, top => 60,
   is(suffix_fastpath_misspelling('Foo Formation', 'Foo Formation', \@classes), undef, 'identical suffix -> no fast path');
   is(suffix_fastpath_misspelling('Foo Limestone', 'Bar Formation', \@classes), undef, 'stems differ');
   is(suffix_fastpath_misspelling('Foo Limestone', 'Foo Formation', []), undef, 'empty class list -> never fires');
+}
+
+# --- suffix_fastpath_misspelling: adjectival -an/-ian variant --------------
+{
+  is(suffix_fastpath_misspelling('Aachen', 'Aachenian', []), 'Aachenian',
+    'stem + "ian" -> fast path, even with no suffix_classes at all');
+  is(suffix_fastpath_misspelling('Aachenian', 'Aachen', undef), 'Aachen',
+    'symmetric: the longer form on the left also matches, undef classes tolerated too');
+  is(suffix_fastpath_misspelling('Iran', 'Iranian', []), 'Iranian', 'stem + "an" -> fast path');
+  is(suffix_fastpath_misspelling('Iranian', 'Iran', []), 'Iran', 'symmetric for "-an" too');
+  is(suffix_fastpath_misspelling('Aachen', 'Aachen', []), undef, 'identical name -> no fast path');
+  is(suffix_fastpath_misspelling('Aachen', 'Berlin', []), undef, 'unrelated names -> no fast path');
+  is(suffix_fastpath_misspelling('Aachen', 'Aachenite', []), undef,
+    'a different trailing suffix ("-ite") does not fast-path');
 }
 
 # --- deterministic_candidates ------------------------------------------------

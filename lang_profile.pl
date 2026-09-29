@@ -1,4 +1,5 @@
 #!/usr/bin/env perl
+# Written by Claude, under the guidance of Michael McClennen.
 # Run the Phase 2 language check over the input CSV.
 #   perl lang_profile.pl input.csv [--out annotated.csv] [--cc FR,DE] [--min 20]
 # Prints a per-country summary to STDOUT; writes a per-row annotated CSV

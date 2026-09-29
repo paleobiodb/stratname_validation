@@ -1,3 +1,4 @@
+# Written by Claude, under the guidance of Michael McClennen.
 use strict; use warnings; use utf8;
 use Test::More;
 use FindBin; use lib "$FindBin::Bin/../lib";

@@ -114,6 +114,15 @@ Modules in `lib/`, each with a test in `t/`, all runnable with no network:
 - `StratSources` — `s2_search` (phrase-quoted title/abstract search) and `xdd_snippets`
   (full-text), both returning normalized hits `{source,title,text,authors,venue,year,doi,url}`.
   The Semantic Scholar key is read from env `S2_API_KEY`; never hardcode or commit it.
+  **Query enrichment (2026-09-28 user decision):** every query from both sources also
+  includes the fixed word "fossils" (these are all units fossils were found in; the word
+  should appear in almost every genuinely relevant paper's abstract) plus an optional
+  `extra_terms` list, appended as separate, UNQUOTED terms alongside the phrase-quoted name
+  -- never folded into the phrase itself. Neither source requires every query word to be
+  present (both rank on term overlap, per the user's own description of their behavior), so
+  this only narrows/ranks results and never strictly excludes a hit for lacking one of these
+  words. `StratSearch::hits_for_candidate` (below) is what actually decides what goes into
+  `extra_terms` for a given search.
 - `t/fixtures/xdd_*.json` are real captures. `s2_search.json` is hand-written from the
   documented shape (unauthenticated capture got HTTP 429); replace with a real capture.
 - `StratIntervalDB` — the interval-age lookup (Section 11 Q3), backed by MariaDB's
@@ -124,10 +133,23 @@ Modules in `lib/`, each with a test in `t/`, all runnable with no network:
   wire as `StratAge::age_tier`'s `period_of` callback), and `overlapping_intervals`
   (reverse lookup for Step 1b) as pure-Perl computations from there; inject `rows` in tests,
   no DB needed. Filters to the standard chronostratigraphic `scales.scale_rank`s
-  (period/system, epoch/series, age/stage, etc.) when loading from a live DB — about 1,000
-  of the table's 1,769 rows are magnetostratigraphic chrons / biostrat zones (e.g.
-  `C32r.1n`, `G. cretacea PRZ`) under scale_nos with no entry in `scales` at all; real
-  chronostrat names are ~692 rows. Default connection: `pbdb`@`127.0.0.1:3306` (or
+  (period/system, epoch/series, age/stage, etc.) AND `scale_no = 1` when loading from a live
+  DB — about 1,000 of the table's 1,769 rows are magnetostratigraphic chrons / biostrat zones
+  (e.g. `C32r.1n`, `G. cretacea PRZ`) under scale_nos with no entry in `scales` at all, dropped
+  by the scale_rank filter. **`scale_no = 1` restriction (2026-09-29 user correction):** the
+  scale_rank filter alone still let through regional/local correlation scales that are
+  legitimately rank-classified as age/stage but are NOT the International Chronostratigraphic
+  Timescale (South American SALMA land-mammal ages, European "MN" biozones, etc.) — these were
+  showing up as wrong interval-enrichment search terms (e.g. "MN 1", "Friasian", "Vorohuean",
+  "Riochican", "Stephanian B" picked as the "narrowest overlapping interval" for
+  `StratSearch`'s term ladder / `StratStep1b`'s retry sweep, crowding out the real ICS stage
+  the same way the unregistered chrons/zones already did). `scale_no = 1` is confirmed to be
+  the ICS; restricting to it at the SQL level drops the real chronostrat row count from ~692 to
+  **171**, and applies uniformly to `lookup_age`/`period_of`/`overlapping_intervals` alike — a
+  model's real-text `lookup_age` tool call for a genuinely-cited regional term now correctly
+  misses (`found=>0`) rather than resolving to a non-ICS numeric range; StratAgeTool already
+  treats a miss as clean and non-fatal (Section 7), so this doesn't introduce a new failure
+  mode. Default connection: `pbdb`@`127.0.0.1:3306` (or
   `STRAT_DB_{HOST,PORT,NAME,USER,PASSWORD}`), user/password `pbdbuser`/`floop` — the same
   dev credentials already checked into `frontend/pbapi/config.yml`, not a secret.
 - `StratAgeTool` — the `lookup_age` Ollama tool-calling contract: `tool_schema()` for the
@@ -217,8 +239,22 @@ connections) both up. No remaining environment blockers for Phase 3's LLM/DB orc
 - `StratStep2` — Step 2's misspelling candidate generation (Section 2). Candidate sources,
   cheapest/most-trusted first: `suffix_fastpath_misspelling` (a CONFIRMED sibling differing
   by exactly one listed suffix class -- instant, no search; the suffix list is
-  `StratLang::suffix_classes()`, Section 11 Q13 -- see the Phase 2 lexicon note below);
-  every sibling's literal spelling tried as a full search-and-
+  `StratLang::suffix_classes()`, Section 11 Q13 -- see the Phase 2 lexicon note below), OR by
+  the adjectival **"-an"/"-ian" ending** (2026-09-29 user rule: "Aachen"/"Aachenian" -- if one
+  is valid, the other is too; unconditional, independent of `suffix_classes`, since it's a
+  grammatical ending glued directly onto the stem, not a separate trailing word -- checked by
+  `_adjectival_suffix_match`, a plain "does A equal B+an/B+ian either direction" string check,
+  deliberately not a general stem-mutation rule like "Italy"/"Italian"). Verified live against
+  the real `stratc_no=3` group (Aachen/Aachenian, Belgium+Netherlands, the same group the
+  hits-judged investigation below flagged as expensive): `stratn_no=7` ("Aachen", Mbr, NL)
+  failed its own Step 1 search (4 hits judged) and then landed on Misspelling->Aachenian with
+  **zero** further search/judge calls, instead of the 8 hits judged across 5 candidate probes
+  it took before this rule existed -- total hits judged for the whole 5-row group dropped from
+  24 to 13 (that drop also partly reflects the `scale_no=1` interval fix directly above, not
+  this rule alone). (A sibling row in that same group, `stratn_no=6`, separately resolved via
+  the pre-existing `cross_border_rescue` mechanism below rather than this new rule -- both are
+  correct, independent ways to avoid Step 2's expensive candidate search.)
+  Then every sibling's literal spelling tried as a full search-and-
   verify candidate (via the same `fetch_hits` + Step 1b retry + `verify_step1` machinery as
   Step 1, reusing the FAILING name's own given country/rank/age context); then, only if no
   sibling confirms, `deterministic_candidates` (StratLang's `%GENERIC_TYPO` table and
@@ -273,9 +309,22 @@ connections) both up. No remaining environment blockers for Phase 3's LLM/DB orc
 
 - `StratSearch` — tiny shared helper factored out of `StratStep2` once
   `StratPositionalModifier` needed the identical logic: `hits_for_candidate($name,
-  s2_http=>, xdd_http=>, bottom=>, top=>, db=>)` is `fetch_hits` plus, only if that's empty,
-  the Step 1b interval-enriched retry. Anything that needs to search a candidate spelling
-  "the same way Step 1 does" should use this rather than reimplementing the combo.
+  s2_http=>, xdd_http=>, bottom=>, top=>, db=>, country_name=>)` is `fetch_hits` plus, only if
+  that's empty, the Step 1b interval-enriched retry. Anything that needs to search a
+  candidate spelling "the same way Step 1 does" should use this rather than reimplementing
+  the combo.
+  **Term ladder (2026-09-28 user decision, on top of `StratSources`' own "fossils" term
+  above):** the FIRST query for any candidate also asks for `country_name` and the narrowest
+  age interval overlapping `bottom`/`top` (via `StratStep1b::candidate_intervals`) as
+  `extra_terms` — maximally specific, to cut down homonym/irrelevant noise before an LLM ever
+  has to look at a hit. If that finds nothing, drops back to the bare name+fossils query
+  before giving up (a genuine hit's text might just not happen to state the country or
+  interval explicitly) — only THEN, if that's also empty, falls through to the original Step
+  1b sweep over every other candidate interval (unchanged, no country term there, since
+  country alone already had its own dedicated attempt). This is a search-call-count increase
+  (up to 2 extra HTTP GETs per candidate over the old bare-only search), not an LLM-call
+  increase — the goal is fewer, more relevant hits reaching `judge_hit` at all, which is where
+  the real (token) cost lives.
 - `StratPositionalModifier` — the both-forms search and swapped-prefix check (Section 3).
   `check_both_forms` first checks the known-exceptions flat file (`load_exceptions`/
   `save_exceptions`/`add_exception` — JSON, case-insensitive exact-name lookup, starts empty
@@ -347,18 +396,104 @@ before this point had used hand-crafted names that happened to already include a
   `StratGroupReconcile` afterward).
 - `StratOutput` — incremental CSV writer + checkpoint (Section 11 Q21/Q22). Columns:
   `stratn_no,name,stratc_no,classification,corrected_name,corrected_rank,age_suspect,
-  wrong_country,bibliographic_reference,notes`. `open_writer` appends and writes the header
-  only for a genuinely fresh/empty file (verified: a second writer opened on a non-empty file
-  does not duplicate the header). Checkpoint is just the last-completed `stratc_no` in a
-  one-line file.
+  wrong_country,bibliographic_reference,notes,elapsed_seconds` (the last is
+  `StratPipeline::run_group`'s own per-name wall-clock timing, not part of the plan's schema —
+  added for operational visibility into where the pipeline's time actually goes). `open_writer`
+  appends and writes the header only for a genuinely fresh/empty file (verified: a second
+  writer opened on a non-empty file does not duplicate the header). Checkpoint is just the
+  last-completed `stratc_no` in a one-line file. Also has `pipeline_error_groups($path)`
+  (distinct `stratc_no`s with a `pipeline_error` row) and `purge_group($path, $stratc_no)`
+  (rewrites the CSV with one group's rows removed) — the mechanics behind `run_pipeline.pl`'s
+  `--retry-errors`/`--retry-range` modes below.
+- `StratClaude` — Claude API backend, a drop-in alternative to `StratOllama` (`our @ISA =
+  ('StratOllama')`, overrides only `new`/`chat`; the shared tool-calling loop in
+  `StratOllama::run` is inherited verbatim and works unmodified against either backend). Talks
+  to the real Messages API via raw HTTP (`HTTP::Tiny`+`JSON::PP` — Perl has no official
+  Anthropic SDK). Translates the shared internal message shape to/from Claude's wire format:
+  extracts `system`-role messages to the top-level `system` field; coalesces consecutive
+  `tool`-role messages into ONE Claude `user` message with multiple `tool_result` blocks
+  (required — splitting them across messages is documented to silently discourage parallel
+  tool calls); injects `additionalProperties:false` into every object in a `format` schema
+  (Claude's structured-outputs requirement; the Ollama-era schemas don't set it, patched once
+  here instead of in every schema file). `usage()`/`estimated_cost(input_per_mtok=>,
+  output_per_mtok=>)` expose Anthropic's own real reported token counts (not an estimate).
+  Built to get a real, measured cost figure for the full ~27,000-name run and to sidestep the
+  local CPU/memory ceiling entirely (see the Performance finding above) — Claude API calls run
+  at many groups/minute rather than the Ollama backend's groups/hour. Verified live end to end
+  including a real `lookup_age` tool call. Wired into `run_pipeline.pl` via `--llm-backend
+  claude` (needs `ANTHROPIC_API_KEY`; defaults `--model` to `claude-sonnet-5` when not
+  overridden; a small `%DEFAULT_PRICE` table covers `claude-sonnet-5`/`haiku-4-5`/`opus-5`,
+  `--price-input`/`--price-output` override or cover any other model).
 - `run_pipeline.pl` — the runnable driver: `perl run_pipeline.pl [--out file.csv]
-  [--checkpoint file] [--exceptions file] [--model NAME] [--limit N]
-  [--progress-every N]`. **Verified live, twice in sequence**: first run processed real
-  `stratc_no=1` (`'Arqov`, Israel) end to end (real search, real `llama3.1:8b` judgment) ->
-  classified Valid, correct CSV row written, checkpoint saved as 1; second run (same
-  checkpoint/output files) correctly printed "Resuming after stratc_no=1", skipped straight to
-  `stratc_no=2` (`'Ubeidiya`), appended its row without duplicating the header, and advanced
-  the checkpoint to 2 — the resumability design works as intended.
+  [--checkpoint file] [--exceptions file] [--model NAME] [--limit N] [--progress-every N]
+  [--sample-per-country N] [--sample-file file.json] [--llm-backend ollama|claude]
+  [--price-input $/MTok] [--price-output $/MTok] [--retry-errors] [--retry-range MIN:MAX]`.
+  **Verified live, twice in sequence**: first run processed real `stratc_no=1` (`'Arqov`,
+  Israel) end to end (real search, real `llama3.1:8b` judgment) -> classified Valid, correct
+  CSV row written, checkpoint saved as 1; second run (same checkpoint/output files) correctly
+  printed "Resuming after stratc_no=1", skipped straight to `stratc_no=2` (`'Ubeidiya`),
+  appended its row without duplicating the header, and advanced the checkpoint to 2 — the
+  resumability design works as intended.
+  - `--sample-per-country N` draws a stratified evaluation sample (Section 9: "spanning... a
+    spread of countries") via `StratReader::sample_stratc_nos` instead of the full table — ~N
+    groups per distinct country. Saved to `--sample-file` on first use, reloaded on any later
+    run with the same file, so a resumed run sees the identical group set.
+  - `--retry-errors` reprocesses every group with a `classification=pipeline_error` row in the
+    EXISTING `--out` file (`StratOutput::pipeline_error_groups`), re-running the WHOLE group
+    (Step 2b/2c reconciliation needs every member together), purging and rewriting just that
+    group's rows in `--out` once its fresh replacement is ready
+    (`StratOutput::purge_group`), with checkpointing disabled — the error set is recomputed
+    fresh from `--out`'s current contents on every invocation, so an interrupted retry pass is
+    just re-run with the same command.
+  - `--retry-range MIN:MAX` is the same purge-and-reprocess machinery, but sources its group
+    list from `--sample-file` filtered to `stratc_no` in `[MIN,MAX]`, for redoing a stretch
+    that was silently mis-processed rather than cleanly flagged `pipeline_error` — see the
+    `fetch_hits` finding directly below for why this mode exists.
+  - **Real bug found and fixed during the first live Claude-backed sample run (2026-09-28):**
+    `StratStep1::fetch_hits` used to swallow a completely-failed search (both Semantic Scholar
+    AND xDD erroring) the same as a genuine zero-hit result — `eval`+`warn` on each source
+    independently, with no check that at least one had actually succeeded. During a sustained
+    Semantic Scholar 429 rate-limit outage (StratHTTP's own retries exhausted every call), this
+    produced 171 ordinary-looking `"Not found"` rows across 150 groups (`stratc_no`
+    6984-16939) instead of `pipeline_error` — a real violation of Section 7's "never a silent
+    real classification on failure," caught by inspecting the run's own token-usage log (input/
+    output token counts were frozen across that entire stretch — proof the LLM was never even
+    called, since `fetch_hits` had returned empty and Step 1 had nothing to judge). Fixed:
+    `fetch_hits` now dies whenever it has NO hits AND at least one source failed (still
+    tolerates one source failing when the other still comes back with real hits, logging a
+    `warn` as before) — deliberately stricter than "both sources failed": a single failed
+    source might well have had the hit that would have confirmed the name, so "no hits, and a
+    source is down" isn't trustworthy as a genuine zero-hit search the way "no hits, and both
+    sources actually ran" is. A genuine zero-hit result (both sources ran fine, neither found
+    anything) still returns an empty list as before. Either way the failure correctly
+    propagates through `judge_hit`/`verify_step1` to `StratPipeline::_process_name`'s outer
+    `eval` and becomes `pipeline_error` as intended. Since the already-written rows for that
+    range say `"Not found"`, not `pipeline_error`, they aren't caught by `--retry-errors` —
+    hence `--retry-range`, to redo that specific stretch once the fix landed and the S2 outage
+    cleared.
+  - **A second, closely related bug found and fixed during the `--retry-range` redo pass
+    itself (2026-09-28):** `StratStep1::verify_step1` had the same class of gap on the LLM
+    side. When every hit's `judge_hit` call fails (caught live: the Anthropic account's credit
+    balance ran out mid-run, so every call died immediately with an HTTP 400), the per-hit loop
+    skips each one (`next if $j->{pipeline_error}`) and falls through to a legitimate-looking
+    `{status => 'unconfirmed', ...}` — indistinguishable from genuinely judging every hit and
+    confirming none of them. This produced more silent `"Not found"` rows with the tell-tale
+    symptom of zero token usage recorded for the whole affected stretch. Fixed the same way as
+    `fetch_hits`: `verify_step1` now dies if there were hits to judge but every single one
+    failed (`@judged && !grep { !$_->{judgment}{pipeline_error} } @judged`), propagating to
+    `pipeline_error` as intended. A partial failure (some hits judged fine, at least one
+    genuinely didn't confirm) is unaffected — still a trustworthy `unconfirmed`.
+  - **Per-query logging (2026-09-28):** `StratStep1::fetch_hits` now prints one `QUERY
+    stratn_no=... name="..." terms="..."` line to STDERR for every search it runs — `stratn_no`
+    and the row's own given name (both optional, passed through from `StratSearch`'s
+    `stratn_no`/`given_name`, default to `''`/the term itself for direct/test callers), and the
+    actual term sent to the sources. Since `fetch_hits` always queries Semantic Scholar and xDD
+    with the identical term, one line always covers both. `given_name` is the row's ORIGINAL
+    name throughout — not whatever candidate spelling or interval-suffixed term a particular
+    query actually used (Step 2 candidates, Step 1b interval retries, the positional-modifier
+    stripped/swapped forms) — so every query triggered while resolving one row can be traced
+    back to it in the run's own log file (captured via the same STDERR redirection
+    `run_pipeline.pl`'s progress lines already rely on).
 
 ## Next steps
 - The full pipeline is built, tested (398 tests, `prove -l t/`), and verified live end to end

@@ -1,4 +1,5 @@
 package StratStep1b;
+# Written by Claude, under the guidance of Michael McClennen.
 # Step 1b: interval-enriched retry (plan Section 2). If Step 1's bare-name search
 # finds nothing, retry with "name + interval" for each named interval overlapping
 # the given numeric age range, before falling through to Step 2's candidate

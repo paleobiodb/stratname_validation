@@ -1,4 +1,5 @@
 package StratOllama;
+# Written by Claude, under the guidance of Michael McClennen.
 # Minimal Ollama /api/chat client with a tool-calling loop (plan Section 6/7/11 Q3).
 # Local calls aren't rate-limited and retries are cheap (Section 7) -- unlike
 # StratHTTP (built for the paced, backoff-retried Semantic Scholar/xDD calls),
@@ -92,7 +93,13 @@ sub run {
       my $handler = $self->{tools}{$fn};
       my $result  = $handler ? $handler->($args) : { found => 0, error => "no such tool '$fn'" };
       push @{ $o{tool_log} }, { tool => $fn, args => $args, result => $result } if $o{tool_log};
-      push @msgs, { role => 'tool', content => JSON::PP->new->utf8->canonical->encode($result) };
+      # tool_use_id carried through even though Ollama's own wire format
+      # doesn't need it (matching is implicit there) -- StratClaude (a
+      # subclass reusing this same loop) needs it to correlate a tool_result
+      # block back to the tool_use call it answers, and Ollama's chat()
+      # simply ignores the extra key.
+      push @msgs, { role => 'tool', tool_use_id => $call->{id},
+                    content => JSON::PP->new->utf8->canonical->encode($result) };
     }
   }
   die "gave up after $self->{max_tool_rounds} tool-calling rounds without a final answer\n";

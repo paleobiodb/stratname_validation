@@ -1,3 +1,4 @@
+# Written by Claude, under the guidance of Michael McClennen.
 use strict; use warnings;
 use Test::More;
 use FindBin; use lib "$FindBin::Bin/../lib";
@@ -20,5 +21,25 @@ is_deeply([ map { $_->{stratn_no} } @got ], [1, 2, 5], 'good rows kept, in order
 is(scalar @warnings, 2, 'one warning per skipped row');
 like($warnings[0], qr/stratn_no=3/);
 like($warnings[1], qr/stratn_no=4/);
+
+# stratc_nos filter: builds a WHERE ... IN (...) clause and binds the values
+{
+  package FakeDBH;
+  sub new { return bless {}, shift }
+  sub selectall_arrayref {
+    my ($self, $sql, $attrs, @bind) = @_;
+    $self->{sql} = $sql; $self->{bind} = \@bind;
+    return [];
+  }
+  package main;
+  my $fake = FakeDBH->new;
+  StratReader->new(dbh => $fake, stratc_nos => [5, 9, 12]);
+  like($fake->{sql}, qr/WHERE stratc_no IN \(\?,\?,\?\)/, 'IN clause built for the right count');
+  is_deeply($fake->{bind}, [5, 9, 12], 'stratc_no values bound, not interpolated');
+
+  my $fake2 = FakeDBH->new;
+  StratReader->new(dbh => $fake2);
+  unlike($fake2->{sql}, qr/WHERE/, 'no stratc_nos given -> no WHERE clause, full table');
+}
 
 done_testing;

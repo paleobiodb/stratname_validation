@@ -1,4 +1,5 @@
 package StratPipeline;
+# Written by Claude, under the guidance of Michael McClennen.
 # Per-name orchestration (plan Section 2/4): ties the positional-modifier
 # both-forms check, Step 1 (+1b retry), Wrong Country, and Step 2 together into
 # the single "raw result" StratGroupReconcile needs for its end-of-group pass.
@@ -6,6 +7,7 @@ package StratPipeline;
 # no final documentation call) -- that's StratGroupReconcile's job, once every
 # member of the concept group has gone through process_name.
 use strict; use warnings;
+use Time::HiRes ();
 use StratLang;
 use StratRank;
 use StratCountry;
@@ -58,6 +60,7 @@ sub _process_name {
     rank_full => $rank_full, rank_mode => $a{rank_mode},
     ollama => $a{ollama}, tools => $a{tools}, db => $a{db},
     s2_http => $a{s2_http}, xdd_http => $a{xdd_http},
+    stratn_no => $a{stratn_no},   # for fetch_hits' per-query log line only
   );
 
   if (StratLang::find_positional_modifier($name)) {
@@ -88,7 +91,8 @@ sub _process_name {
   my @hits = $a{hits_for}
     ? $a{hits_for}->($search)
     : hits_for_candidate($search, s2_http => $a{s2_http}, xdd_http => $a{xdd_http},
-        bottom => $bottom, top => $top, db => $a{db});
+        bottom => $bottom, top => $top, db => $a{db},
+        stratn_no => $a{stratn_no}, given_name => $name, country_name => $ctx{country_name});
   my $r1 = verify_step1(%ctx, name => $search, hits => \@hits);
 
   if ($r1->{status} eq 'valid') {
@@ -131,6 +135,7 @@ sub _after_step1 {
     ollama => $a{ollama}, tools => $a{tools}, db => $a{db},
     s2_http => $a{s2_http}, xdd_http => $a{xdd_http}, hits_for => $a{hits_for},
     siblings => $a{siblings} // [], suffix_classes => $a{suffix_classes} // [],
+    stratn_no => $a{stratn_no},
   );
   if ($r2->{status} eq 'misspelling') {
     return { %base, raw_status => 'misspelling', target => $r2->{target}, citation => $r2->{citation},
@@ -173,12 +178,14 @@ sub run_group {
     my %seen_cc;
     my @sibling_ccs = grep { !$seen_cc{$_}++ } map { $_->{cc} } @others;
 
+    my $t0 = Time::HiRes::time();
     my $r = $process->(
       stratn_no => $row->{stratn_no}, name => $row->{name}, rank => $row->{rank},
       cc => $row->{cc}, early_age => $row->{early_age}, late_age => $row->{late_age},
       rank_mode => $rank_mode, siblings => \@siblings, sibling_ccs => \@sibling_ccs,
       %shared,
     );
+    $r->{elapsed_seconds} = sprintf('%.1f', Time::HiRes::time() - $t0);
     $confirmed{ $row->{stratn_no} } = 1 if $r->{raw_status} eq 'valid';
     push @raw, $r;
   }

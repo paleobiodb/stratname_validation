@@ -1,4 +1,5 @@
 #!/usr/bin/env perl
+# Written by Claude, under the guidance of Michael McClennen.
 # Runs the full stratigraphic name verification pipeline (plan Section 4:
 # "single sequential pass") against the real input, pbdb.strat_names_view,
 # ordered by stratc_no. Resumable: writes output incrementally per concept
@@ -8,29 +9,84 @@
 #   perl run_pipeline.pl [--out output.csv] [--checkpoint checkpoint.txt]
 #                         [--exceptions exceptions.json] [--model MODEL]
 #                         [--limit N] [--progress-every N]
+#                         [--sample-per-country N] [--sample-file file.json]
+#                         [--llm-backend ollama|claude]
+#                         [--price-input $/MTok] [--price-output $/MTok]
+#                         [--retry-errors]
 #
-# Needs Ollama reachable (default model llama3.1:8b) and S2_API_KEY set for
-# real Semantic Scholar search (xDD needs no key). See CLAUDE.md for the
-# performance finding: this is a genuinely long-running job on CPU-only
-# hardware -- --limit is there for a bounded trial run, not the real thing.
+# --retry-errors reprocesses every concept group that has a `pipeline_error`
+# row in the EXISTING --out file (a name-level failure -- e.g. a search
+# provider outage that exhausted StratHTTP's retries -- Section 7: never a
+# silent real classification), instead of reading from stratc_no order or a
+# sample file. Re-processes the WHOLE group, not just the failed row: a
+# group's Step 2b/2c reconciliation needs every member's status together, so
+# a sibling that already succeeded is worth a little redundant re-work to
+# keep that consistent. Re-computes the error set FRESH from --out's current
+# contents every time it's invoked (a group's stale rows are purged from
+# --out only once its own fresh replacement is written), so it needs no
+# separate checkpoint -- interrupt it and just run --retry-errors again;
+# whatever's still marked pipeline_error is what's left to do. --checkpoint
+# is unused in this mode. Exits early with a message if --out has no
+# pipeline_error rows.
+#
+# --retry-range MIN:MAX reprocesses every group from the EXISTING --sample-file
+# whose stratc_no falls in [MIN,MAX] -- for redoing a stretch that was
+# silently mis-processed rather than cleanly flagged pipeline_error (caught
+# live 2026-09-28: fetch_hits used to swallow a fully-failed search, S2/xDD
+# both down, as a legitimate zero-hit result -- see StratStep1.pm -- so a
+# sustained S2 429 outage produced ordinary-looking "Not found" rows instead
+# of pipeline_error for stratc_no 6984-16939). Uses the same purge-then-append
+# mechanics as --retry-errors (no checkpoint, safely re-runnable). Mutually
+# exclusive with --retry-errors.
+#
+# --sample-per-country N draws a stratified evaluation sample (Section 9:
+# "spanning... a spread of countries") instead of the full table: ~N concept
+# groups per distinct country (fewer if a country has fewer than N). The
+# sampled stratc_no list is saved to --sample-file on first use and reloaded
+# from there on any later run with the same --sample-file, so a resumed run
+# (via --checkpoint) sees the identical group set rather than a fresh random
+# draw -- resumability depends on this.
+#
+# --llm-backend claude uses the real Claude API (StratClaude) instead of local
+# Ollama -- built to get a measured cost estimate for the full run and to
+# sidestep the local CPU/memory ceiling (CLAUDE.md's Performance finding).
+# Needs ANTHROPIC_API_KEY set. --model then defaults to claude-sonnet-5
+# instead of llama3.1:8b (pass --model explicitly to use a different one).
+# At exit, prints accumulated token usage and an estimated cost (a built-in
+# price table covers claude-sonnet-5/haiku-4-5/opus-5; --price-input/
+# --price-output overrides or covers any other model).
+#
+# --llm-backend ollama (default) needs Ollama reachable (default model
+# llama3.1:8b). Either backend needs S2_API_KEY set for real Semantic Scholar
+# search (xDD needs no key). See CLAUDE.md for the performance finding: the
+# Ollama backend is a genuinely long-running job on CPU-only hardware --
+# --limit is there for a bounded trial run, not the real thing.
 use strict;
 use warnings;
 use utf8;
 use FindBin; use lib "$FindBin::Bin/lib";
 use Getopt::Long;
-use StratReader;
+use JSON::PP;
+use StratReader qw(sample_stratc_nos);
 use StratIntervalDB;
 use StratOllama;
+use StratClaude;
 use StratAgeTool;
 use StratSources qw(s2_client xdd_client);
 use StratPipeline qw(run_group);
 use StratGroupReconcile qw(reconcile_group);
-use StratOutput qw(open_writer write_group load_checkpoint save_checkpoint);
+use StratOutput qw(open_writer write_group load_checkpoint save_checkpoint
+                    pipeline_error_groups purge_group);
 use StratPositionalModifier qw(load_exceptions save_exceptions);
 use StratLang qw(suffix_classes);
 
 binmode STDOUT, ':encoding(UTF-8)';
 binmode STDERR, ':encoding(UTF-8)';
+# Autoflush STDERR: progress lines must land on disk as each group finishes,
+# not sit in a buffer -- otherwise a hard kill (e.g. an out-of-memory
+# termination, as happened on 2026-09-25) loses the whole log even though the
+# checkpoint/output CSV (which flush explicitly per group) survive intact.
+STDERR->autoflush(1);
 
 my $out             = 'strat_output.csv';
 my $checkpoint_path = 'strat_checkpoint.txt';
@@ -38,25 +94,102 @@ my $exceptions_path = 'strat_exceptions.json';
 my $model           = 'llama3.1:8b';
 my $limit;              # stop after this many groups (bounded trial runs)
 my $progress_every  = 1;
+my $sample_per_country;
+my $sample_file     = 'strat_sample.json';
+my $llm_backend     = 'ollama';
+my ($price_input, $price_output);
+my $retry_errors;
+my $retry_range;
 
 GetOptions(
-  'out=s'             => \$out,
-  'checkpoint=s'      => \$checkpoint_path,
-  'exceptions=s'      => \$exceptions_path,
-  'model=s'           => \$model,
-  'limit=i'           => \$limit,
-  'progress-every=i'  => \$progress_every,
+  'out=s'                => \$out,
+  'checkpoint=s'         => \$checkpoint_path,
+  'exceptions=s'         => \$exceptions_path,
+  'model=s'              => \$model,
+  'limit=i'              => \$limit,
+  'progress-every=i'     => \$progress_every,
+  'sample-per-country=i' => \$sample_per_country,
+  'sample-file=s'        => \$sample_file,
+  'llm-backend=s'        => \$llm_backend,
+  'price-input=f'        => \$price_input,
+  'price-output=f'       => \$price_output,
+  'retry-errors'         => \$retry_errors,
+  'retry-range=s'        => \$retry_range,
 ) or die "usage: $0 [--out file.csv] [--checkpoint file] [--exceptions file] "
-       . "[--model NAME] [--limit N] [--progress-every N]\n";
+       . "[--model NAME] [--limit N] [--progress-every N] "
+       . "[--sample-per-country N] [--sample-file file.json] "
+       . "[--llm-backend ollama|claude] [--price-input \$/MTok] [--price-output \$/MTok] "
+       . "[--retry-errors] [--retry-range MIN:MAX]\n";
 
-my $reader = StratReader->new;
+die "--llm-backend must be 'ollama' or 'claude', got '$llm_backend'\n"
+  unless $llm_backend eq 'ollama' || $llm_backend eq 'claude';
+$model = 'claude-sonnet-5' if $llm_backend eq 'claude' && $model eq 'llama3.1:8b';
+
+# Cached pricing (see CLAUDE.md) -- $/MTok [input, output]. Only used for the
+# end-of-run cost estimate when --price-input/--price-output aren't given.
+my %DEFAULT_PRICE = (
+  'claude-sonnet-5'  => [2, 10],
+  'claude-haiku-4-5' => [1, 5],
+  'claude-opus-5'    => [5, 25],
+);
+
+die "--retry-errors and --retry-range are mutually exclusive\n" if $retry_errors && defined $retry_range;
+my $retry_mode = $retry_errors || defined $retry_range;
+
+my $reader;
+if ($retry_mode) {
+  die "--retry-errors/--retry-range needs --out ($out) to already exist\n" unless -e $out;
+  my @groups;
+  if ($retry_errors) {
+    @groups = pipeline_error_groups($out);
+    unless (@groups) {
+      print STDERR "No pipeline_error rows found in $out -- nothing to retry.\n";
+      exit 0;
+    }
+    print STDERR scalar(@groups) . ' group(s) with a pipeline_error row will be retried: '
+      . join(',', @groups) . "\n";
+  } else {
+    my ($lo, $hi) = split /:/, $retry_range;
+    die "--retry-range needs MIN:MAX (got '$retry_range')\n" unless defined $hi && length $hi;
+    die "--retry-range needs --sample-file ($sample_file) to already exist\n" unless -e $sample_file;
+    open my $fh, '<', $sample_file or die "can't read $sample_file: $!\n";
+    local $/; my $json = <$fh>; close $fh;
+    my $all = JSON::PP::decode_json($json);
+    @groups = sort { $a <=> $b } grep { $_ >= $lo && $_ <= $hi } @$all;
+    unless (@groups) {
+      print STDERR "No groups from $sample_file fall within $retry_range -- nothing to retry.\n";
+      exit 0;
+    }
+    print STDERR scalar(@groups) . " group(s) in range $retry_range will be redone: "
+      . join(',', @groups) . "\n";
+  }
+  $reader = StratReader->new(stratc_nos => \@groups);
+} elsif ($sample_per_country) {
+  my $stratc_nos;
+  if (-e $sample_file) {
+    open my $fh, '<', $sample_file or die "can't read $sample_file: $!\n";
+    local $/; my $json = <$fh>; close $fh;
+    $stratc_nos = JSON::PP::decode_json($json);
+    print STDERR 'Loaded existing sample (' . scalar(@$stratc_nos) . " groups) from $sample_file\n";
+  } else {
+    $stratc_nos = sample_stratc_nos($sample_per_country);
+    open my $fh, '>', $sample_file or die "can't write $sample_file: $!\n";
+    print $fh JSON::PP->new->canonical->encode($stratc_nos);
+    close $fh;
+    print STDERR 'Sampled ' . scalar(@$stratc_nos)
+      . " concept groups (~$sample_per_country/country), saved to $sample_file\n";
+  }
+  $reader = StratReader->new(stratc_nos => $stratc_nos);
+} else {
+  $reader = StratReader->new;
+}
 my $db     = StratIntervalDB->new;
-my $ollama = StratOllama->new(model => $model);
+my $ollama = $llm_backend eq 'claude' ? StratClaude->new(model => $model) : StratOllama->new(model => $model);
 my $tools  = StratAgeTool::register_on($ollama, $db);
 my $s2     = s2_client(min_interval => 1);
 my $xdd    = xdd_client(min_interval => 1);
 
-my $checkpoint = load_checkpoint($checkpoint_path);
+my $checkpoint = $retry_mode ? undef : load_checkpoint($checkpoint_path);
 my $exceptions = load_exceptions($exceptions_path);
 my $writer      = open_writer($out);
 
@@ -80,16 +213,40 @@ while ($i < @rows) {
 
   my $raw = run_group(\@group, %shared);
   my $finalized = reconcile_group($raw);
+  if ($retry_mode) {
+    close $writer->{fh};                    # flush before we reopen the same path to purge
+    purge_group($out, $stratc_no);
+    $writer = open_writer($out);
+  }
   write_group($writer, $stratc_no, $finalized);
-  save_checkpoint($checkpoint_path, $stratc_no);
+  save_checkpoint($checkpoint_path, $stratc_no) unless $retry_mode;
   save_exceptions($exceptions_path, $exceptions);
 
   $n_groups++; $n_names += @group;
   if ($n_groups % $progress_every == 0) {
-    print STDERR "stratc_no=$stratc_no  groups=$n_groups  names=$n_names\n";
+    my $usage_note = '';
+    if ($llm_backend eq 'claude') {
+      my $u = $ollama->usage;
+      $usage_note = "  tokens_in=$u->{input_tokens} tokens_out=$u->{output_tokens}";
+    }
+    print STDERR "stratc_no=$stratc_no  groups=$n_groups  names=$n_names$usage_note\n";
   }
   last if defined $limit && $n_groups >= $limit;
 }
 
 close $writer->{fh};
 print STDERR "Done. $n_groups groups / $n_names names processed this run. Output: $out\n";
+
+if ($llm_backend eq 'claude') {
+  my $u = $ollama->usage;
+  print STDERR sprintf("Claude usage: input=%d output=%d cache_write=%d cache_read=%d\n",
+    @{$u}{qw(input_tokens output_tokens cache_creation_input_tokens cache_read_input_tokens)});
+  my $pi = $price_input  // ($DEFAULT_PRICE{$model} ? $DEFAULT_PRICE{$model}[0] : undef);
+  my $po = $price_output // ($DEFAULT_PRICE{$model} ? $DEFAULT_PRICE{$model}[1] : undef);
+  if (defined $pi && defined $po) {
+    printf STDERR "Estimated cost: \$%.4f (at \$%s/\$%s per MTok for %s)\n",
+      $ollama->estimated_cost(input_per_mtok => $pi, output_per_mtok => $po), $pi, $po, $model;
+  } else {
+    print STDERR "No pricing known for '$model' -- pass --price-input/--price-output for a cost estimate.\n";
+  }
+}

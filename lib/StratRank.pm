@@ -1,4 +1,5 @@
 package StratRank;
+# Written by Claude, under the guidance of Michael McClennen.
 use strict; use warnings;
 use Exporter 'import';
 our @EXPORT_OK = qw(rank_name search_name %RANK_NAME);
