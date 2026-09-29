@@ -44,10 +44,10 @@ my $hit = { title => 'The Foo Formation of Bavaria', venue => 'v', year => 2020 
     bottom => 90, top => 80, given_country_name => 'France');
   is($j->{same_unit}, 0);
 
-  $o = ollama_with(content_resp('nope'), content_resp('still nope'));
+  $o = ollama_with(content_resp('nope'), content_resp('still nope'), content_resp('nope again'));
   $j = judge_wrong_country_hit($o, $m, name => 'Foo', rank_full => 'Formation', bottom => 1, top => 1,
     given_country_name => 'France');
-  ok($j->{pipeline_error}, 'malformed twice -> pipeline_error, not a silent guess');
+  ok($j->{pipeline_error}, 'malformed on every attempt -> pipeline_error, not a silent guess');
 }
 
 # --- determine_wrong_country --------------------------------------------------
@@ -105,7 +105,7 @@ is_deeply(determine_wrong_country(%base, country_mismatch => [], ollama => undef
 
 # a pipeline_error on one hit doesn't block a genuine confirmation from another
 {
-  my $o = ollama_with(content_resp('nope'), content_resp('still nope'), same_unit_resp());
+  my $o = ollama_with(content_resp('nope'), content_resp('still nope'), content_resp('nope again'), same_unit_resp());
   my $r = determine_wrong_country(%base, ollama => $o,
     country_mismatch => [
       { country_mentioned => 'Germany', hit => $hit, age_tier => 1 },

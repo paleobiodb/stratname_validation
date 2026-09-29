@@ -14,6 +14,9 @@ use List::Util qw(max min);
 use JSON::PP;
 use StratSources;
 use StratAge;
+use StratRank ();
+use Unicode::Normalize qw(NFD);
+use Text::Levenshtein::Damerau qw(edistance);
 use Exporter 'import';
 our @EXPORT_OK = qw(fetch_hits judge_hit verify_step1);
 
@@ -33,10 +36,119 @@ my $JUDGE_SCHEMA = {
                    rank_stated_in_hit notes)],
 };
 
+# _core_stem($name) -> $name with a trailing rank word (Formation, Member,
+# Group, Subgroup, Supergroup, Bed -- StratRank::%RANK_NAME's values) stripped
+# off, if present as its own trailing word; otherwise $name unchanged. Used
+# only to compute what a hit's own text should be expected to actually
+# contain -- a paper might use a different rank word than this row's own, or
+# none at all, but the core place-name stem should still appear regardless.
+sub _core_stem {
+  my ($name) = @_;
+  for my $word (values %StratRank::RANK_NAME) {
+    return $1 if $name =~ /^(.+)\s+\Q$word\E$/i;
+  }
+  return $name;
+}
+
+# _fold($str) -> lowercase, diacritics stripped, whitespace-collapsed.
+# NFD-decomposes (splits an accented character into base + combining mark)
+# then drops every combining mark (\p{NonspacingMark}), so "Grès" and "Gres"
+# compare equal (2026-09-29 user decision). Both sides of every comparison in
+# this file go through this, so an accented query still matches an
+# unaccented hit and vice versa.
+sub _fold {
+  my ($str) = @_;
+  $str = NFD($str // '');
+  $str =~ s/\p{NonspacingMark}//g;
+  $str = lc $str;
+  $str =~ s/\s+/ /g;
+  $str =~ s/^\s+|\s+$//g;
+  return $str;
+}
+
+# _fuzzy_threshold($str) -> the max Damerau-Levenshtein edit distance still
+# counted as a match for a string this long. Length-scaled (roughly a third
+# of the length, capped at 4) -- loosened 2026-09-29 (user: "a name which is
+# that close should count") specifically so "Aachenian"/"Aachen" (edit
+# distance 3, one word 9 letters long) passes. Still 0 for very short strings
+# (<4 chars) -- even one edit there risks matching a genuinely different
+# short word (e.g. "Bed"/"Red"). This is a search-time pre-filter, not the
+# actual validity judgment -- a name only THIS close but genuinely wrong is
+# still caught downstream (judge_hit's about_this_unit check, or Step 2's own
+# candidate generation/verification), so leaning loose here costs at most one
+# extra LLM call, not a wrong final classification.
+sub _fuzzy_threshold {
+  my ($str) = @_;
+  my $len = length $str;
+  return 0 if $len < 4;
+  my $t = int(($len + 2) / 3);   # ceil(len/3)
+  return $t > 4 ? 4 : $t;
+}
+
+# _fuzzy_contains($haystack, $needle) -> true if $needle appears in $haystack
+# (both already _fold'ed), exactly or within _fuzzy_threshold edit distance,
+# checked over a sliding window of consecutive haystack words matching
+# $needle's own word count. Exact substring is tried first (cheap, and the
+# overwhelmingly common case); the fuzzy sliding-window scan only runs if
+# that fails.
+sub _fuzzy_contains {
+  my ($haystack, $needle) = @_;
+  return 1 if index($haystack, $needle) >= 0;
+  my @needle_words   = split ' ', $needle;
+  my @haystack_words = split ' ', $haystack;
+  my $n = @needle_words;
+  return 0 unless $n && @haystack_words >= $n;
+  my $threshold = _fuzzy_threshold($needle);
+  return 0 unless $threshold;
+  for my $i (0 .. @haystack_words - $n) {
+    my $window = join ' ', @haystack_words[$i .. $i + $n - 1];
+    return 1 if edistance($needle, $window) <= $threshold;
+  }
+  return 0;
+}
+
+# _hit_mentions_name($hit, $name) -> true if $name's core stem (rank word
+# stripped) appears, diacritic-insensitively and within a small fuzzy
+# tolerance (see _fold/_fuzzy_contains above), anywhere in the hit's
+# title+text. The algorithmic name-presence pre-filter (2026-09-29 user
+# decision): a hit that doesn't even mention the unit being searched for is
+# essentially never a genuine match -- it was very likely returned purely on
+# overlap with the standing "fossils"/country/interval extra terms (the
+# term-ladder cost regression found live 2026-09-28: a typo'd Step 2
+# candidate spelling that matches nothing real can still rank back an
+# unrelated hit purely because it shares those filler terms), not on the
+# actual name. Rejecting these before judge_hit ever sees them saves an LLM
+# call that would almost certainly just reject the hit anyway. Deliberately
+# forgiving (diacritic folding, a small edit-distance allowance, no exact-
+# phrase or word-boundary requirement) -- false negatives (discarding a
+# genuinely relevant hit) are worse than false positives (one wasted LLM
+# call), so this only rejects hits with NO real trace of the name at all. A
+# hit with no title AND no text has nothing to check against and is kept
+# (not this filter's job -- judge_hit's own `sufficient_context` already
+# covers that case).
+sub _hit_mentions_name {
+  my ($hit, $name) = @_;
+  my $stem = _fold(_core_stem($name));
+  return 1 unless length $stem;
+  my $title = $hit->{title} // '';
+  my $text  = $hit->{text}  // '';
+  return 1 unless length($title) || length($text);
+  my $haystack = _fold("$title $text");
+  return _fuzzy_contains($haystack, $stem);
+}
+
 # fetch_hits($name, $s2_http, $xdd_http, s2_limit => 5, xdd_limit => 5,
-#   stratn_no => $stratn_no, given_name => $given_name, extra_terms => [...]) ->
-# list of normalized hits (StratSources shape), Semantic Scholar first, then
-# xDD. `extra_terms` (e.g. country name, age interval -- built by
+#   stratn_no => $stratn_no, given_name => $given_name, extra_terms => [...],
+#   filter_name => $filter_name) -> list of normalized hits (StratSources
+# shape), Semantic Scholar first, then xDD. `filter_name` is what
+# _hit_mentions_name checks for (defaults to $name itself) -- callers that
+# build $name by appending something OTHER than a rank word (StratStep1b's
+# interval-enriched retry appends an age interval, e.g. "Hell Creek Formation
+# Maastrichtian") should pass the real candidate name separately here, since
+# _core_stem only knows how to strip a trailing RANK word, not an arbitrary
+# appended interval -- without this a genuine hit would get wrongly rejected
+# just for not also stating that interval verbatim in its own text.
+# `extra_terms` (e.g. country name, age interval -- built by
 # StratSearch::hits_for_candidate) is passed straight through to both sources,
 # which append it (plus their own standing "fossils" term) as extra unquoted
 # keywords alongside the phrase-quoted name -- see StratSources for why.
@@ -66,10 +178,18 @@ my $JUDGE_SCHEMA = {
 # eval and becomes pipeline_error (Section 7: never a silent real
 # classification). A genuine zero-hit result (both sources ran fine, neither
 # found anything) still returns an empty list, same as before.
+# The name-presence pre-filter (see _hit_mentions_name above) runs AFTER the
+# fetch and BEFORE the pipeline_error check above, so a hit that gets
+# filtered out is treated exactly like a hit that was never returned at all
+# -- if that leaves zero hits and a source genuinely failed, this still dies
+# rather than risk a false "found nothing"; if a source failed but the
+# surviving source's hits all get filtered as spurious, that is NOT
+# trustworthy as a real zero-hit result either, for the same reason.
 sub fetch_hits {
   my ($name, $s2_http, $xdd_http, %o) = @_;
   my $stratn_no   = $o{stratn_no} // '';
   my $given_name  = $o{given_name} // $name;
+  my $filter_name = $o{filter_name} // $name;
   my @extra_terms = @{ $o{extra_terms} || [] };
   my $logged_terms = join(' ', $name, @extra_terms);
   print STDERR "QUERY stratn_no=$stratn_no name=\"$given_name\" terms=\"$logged_terms\"\n";
@@ -78,6 +198,12 @@ sub fetch_hits {
   if ($@) { warn "s2_search('$name') failed: $@" } else { $s2_ok = 1; push @hits, @s2 }
   my @xdd = eval { StratSources::xdd_snippets($xdd_http, $name, limit => $o{xdd_limit} // 5, extra_terms => \@extra_terms) };
   if ($@) { warn "xdd_snippets('$name') failed: $@" } else { $xdd_ok = 1; push @hits, @xdd }
+  my $fetched = @hits;
+  @hits = grep { _hit_mentions_name($_, $filter_name) } @hits;
+  if (@hits != $fetched) {
+    print STDERR "FILTER stratn_no=$stratn_no name=\"$given_name\" fetched=$fetched "
+      . "kept=" . scalar(@hits) . "\n";
+  }
   die "no hits for '$name' but at least one search source failed -- not a genuine "
     . "zero-hit result\n"
     unless @hits || ($s2_ok && $xdd_ok);
@@ -156,18 +282,30 @@ sub _valid_judgment {
   return 1;
 }
 
-# Asks for, validates, and (once) corrects the final structured judgment, per
-# Section 7's two-layer defense: schema-constrained generation first, then a
-# targeted corrective retry naming exactly what was wrong. A judgment that's
-# still malformed after that gets pipeline_error => ... rather than silently
-# defaulting to a real classification.
+# Number of times _final_judgment (and the analogous LLM structured-judgment
+# retry loops in StratStep2/StratWrongCountry) will ask the model for a
+# schema-conforming response before giving up -- 1 initial attempt plus 2
+# corrective retries. Raised from 2 to 3 total (2026-09-29 user decision,
+# prompted by a real pipeline_error caught live: the local llama3.1:8b backend
+# failed BOTH attempts under the old 2-attempt limit) -- local models are
+# measurably less reliable at schema-following than the Claude backend, and a
+# pipeline_error costs a whole group's worth of manual review, so one more
+# free attempt is a cheap trade against that.
+our $MAX_JUDGMENT_ATTEMPTS = 3;
+
+# Asks for, validates, and corrects (up to $MAX_JUDGMENT_ATTEMPTS - 1 times)
+# the final structured judgment, per Section 7's two-layer defense: schema-
+# constrained generation first, then a targeted corrective retry naming
+# exactly what was wrong. A judgment that's still malformed after every
+# attempt gets pipeline_error => ... rather than silently defaulting to a
+# real classification.
 sub _final_judgment {
   my ($ollama, $transcript) = @_;
   my @msgs = (@$transcript, { role => 'user', content => _judgment_request() });
-  for my $attempt (1, 2) {
+  for my $attempt (1 .. $MAX_JUDGMENT_ATTEMPTS) {
     my $resp  = eval { $ollama->chat(\@msgs, undef, format => $JUDGE_SCHEMA) };
     if (my $err = $@) {
-      return { pipeline_error => "judgment call failed: $err" } if $attempt == 2;
+      return { pipeline_error => "judgment call failed: $err" } if $attempt == $MAX_JUDGMENT_ATTEMPTS;
       push @msgs, { role => 'user', content => "That failed ($err). Please try again." };
       next;
     }
@@ -176,7 +314,8 @@ sub _final_judgment {
     if ($data && _valid_judgment($data)) {
       return { map { $_ => $data->{$_} } @REQUIRED_JUDGMENT_FIELDS };
     }
-    return { pipeline_error => 'malformed judgment output after retry' } if $attempt == 2;
+    return { pipeline_error => "malformed judgment output after $MAX_JUDGMENT_ATTEMPTS attempts" }
+      if $attempt == $MAX_JUDGMENT_ATTEMPTS;
     push @msgs, { role => 'assistant', content => $content };
     push @msgs, { role => 'user', content =>
       "Your response was missing or had invalid fields. Respond again with ONLY a "

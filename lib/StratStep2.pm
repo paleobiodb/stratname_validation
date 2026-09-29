@@ -149,17 +149,23 @@ sub _candidate_gen_prompt {
   . '{"candidates":[{"spelling":...,"category":...,"rationale":...}, ...]}.';
 }
 
+# Same rationale and value as StratStep1::$MAX_JUDGMENT_ATTEMPTS (kept as a
+# separate constant per module rather than a shared import, since it's a
+# small, independently-tunable value, not shared state).
+our $MAX_LLM_ATTEMPTS = 3;
+
 # generate_llm_candidates($ollama, name=>, country_name=>, rank_full=>,
 #   max_candidates => 5) -> list of { spelling, category, rationale }.
-# One corrective retry on malformed output (Section 7); if it's still malformed
-# after that, returns an empty list rather than dying -- a name with no LLM
-# candidates just falls through to "unresolved", same as if the model had
-# genuinely found nothing plausible to propose.
+# Up to $MAX_LLM_ATTEMPTS - 1 corrective retries on malformed output (Section
+# 7; raised from 1 to 2, 2026-09-29 -- see StratStep1 for why); if it's still
+# malformed after every attempt, returns an empty list rather than dying -- a
+# name with no LLM candidates just falls through to "unresolved", same as if
+# the model had genuinely found nothing plausible to propose.
 sub generate_llm_candidates {
   my ($ollama, %c) = @_;
   my $max = $c{max_candidates} // 5;
   my @msgs = ({ role => 'user', content => _candidate_gen_prompt(%c, max => $max) });
-  for my $attempt (1, 2) {
+  for my $attempt (1 .. $MAX_LLM_ATTEMPTS) {
     my $resp = eval { $ollama->chat(\@msgs, undef, format => $CANDIDATES_SCHEMA) };
     unless ($@) {
       my $data = eval { JSON::PP->new->utf8->decode($resp->{message}{content} // '') };
@@ -224,7 +230,7 @@ sub _pick_best_candidate {
   my ($ollama, $confirmed, %c) = @_;
   return $confirmed->[0] unless $ollama;
   my @msgs = ({ role => 'user', content => _pick_prompt($confirmed, %c) });
-  for my $attempt (1, 2) {
+  for my $attempt (1 .. $MAX_LLM_ATTEMPTS) {
     my $resp = eval { $ollama->chat(\@msgs, undef, format => $PICK_SCHEMA) };
     unless ($@) {
       my $data = eval { JSON::PP->new->utf8->decode($resp->{message}{content} // '') };

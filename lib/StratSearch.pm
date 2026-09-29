@@ -39,20 +39,24 @@ sub hits_for_candidate {
     ? candidate_intervals($o{db}, $o{bottom}, $o{top}) : ();
   my @extra = grep { defined } ($country, $interval);
 
-  my @hits = fetch_hits($cand, $o{s2_http}, $o{xdd_http},
-    stratn_no => $o{stratn_no}, given_name => $o{given_name}, extra_terms => \@extra);
+  my @hits = fetch_hits($cand, $o{s2_http}, $o{xdd_http}, stratn_no => $o{stratn_no},
+    given_name => $o{given_name}, extra_terms => \@extra, filter_name => $cand);
   return @hits if @hits;
 
   if (@extra) {
     @hits = fetch_hits($cand, $o{s2_http}, $o{xdd_http},
-      stratn_no => $o{stratn_no}, given_name => $o{given_name});
+      stratn_no => $o{stratn_no}, given_name => $o{given_name}, filter_name => $cand);
     return @hits if @hits;
   }
 
+  # filter_name => $cand here (not the interval-appended query string
+  # search_with_interval_retry actually sends) -- see fetch_hits' own doc
+  # comment: a genuine hit about $cand shouldn't be rejected just for not
+  # also stating the appended interval verbatim.
   my $r = search_with_interval_retry(
     name => $cand, bottom => $o{bottom}, top => $o{top}, db => $o{db},
     search => sub { fetch_hits($_[0], $o{s2_http}, $o{xdd_http},
-      stratn_no => $o{stratn_no}, given_name => $o{given_name}) },
+      stratn_no => $o{stratn_no}, given_name => $o{given_name}, filter_name => $cand) },
   );
   return @{ $r->{hits} };
 }

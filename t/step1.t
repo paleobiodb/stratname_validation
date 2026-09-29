@@ -65,14 +65,15 @@ my %ctx = (name => 'Foo Formation', country_name => 'France', country_terms => [
   is($j->{country_match}, 'given');
 }
 
-# judge_hit: still malformed after the retry -> distinct pipeline_error, not a
-# silent real classification
+# judge_hit: still malformed after every attempt -> distinct pipeline_error,
+# not a silent real classification
 {
   my $o = ollama_with(content_resp('no age mentioned here'),
                        content_resp('not json at all'),
-                       content_resp('still not json'));
+                       content_resp('still not json'),
+                       content_resp('nope, still not it'));
   my $j = judge_hit($o, $tools, $hit, %ctx);
-  ok($j->{pipeline_error}, 'malformed twice -> pipeline_error') or diag explain $j;
+  ok($j->{pipeline_error}, 'malformed on every attempt -> pipeline_error') or diag explain $j;
 }
 
 # verify_step1: no age stated -> neutral (tier undef), still confirms Valid
@@ -168,7 +169,7 @@ my %ctx = (name => 'Foo Formation', country_name => 'France', country_terms => [
 {
   my $hit2 = { %$hit, title => 'second paper' };
   my $o = ollama_with(
-    content_resp('x'), content_resp('not json'), content_resp('still not json'),  # hit 1: malformed twice
+    content_resp('x'), content_resp('not json'), content_resp('still not json'), content_resp('nope'), # hit 1: malformed every attempt
     content_resp('ok'), judgment_resp(),                                          # hit 2: valid
   );
   my $r = verify_step1(name => 'Foo Formation', bottom => 90, top => 60, hits => [$hit, $hit2],
@@ -189,8 +190,8 @@ my %ctx = (name => 'Foo Formation', country_name => 'France', country_terms => [
 {
   my $hit2 = { %$hit, title => 'second paper' };
   my $o = ollama_with(
-    content_resp('x'), content_resp('not json'), content_resp('still not json'),  # hit 1: malformed twice
-    content_resp('y'), content_resp('not json'), content_resp('still not json'),  # hit 2: malformed twice
+    content_resp('x'), content_resp('not json'), content_resp('still not json'), content_resp('nope'), # hit 1: malformed every attempt
+    content_resp('y'), content_resp('not json'), content_resp('still not json'), content_resp('nope'), # hit 2: malformed every attempt
   );
   eval {
     verify_step1(name => 'Foo Formation', bottom => 90, top => 60, hits => [$hit, $hit2],
@@ -229,7 +230,7 @@ sub down_http { StratHTTP->new(max_retries => 0, sleep => sub {}, transport => s
 # real hits -- a single name's search shouldn't abort a 27,000-name batch run
 # over a one-source hiccup as long as the result is trustworthy.
 {
-  my $s2_ok = s2_returning({ title => 'A paper', paperId => 'p1' });
+  my $s2_ok = s2_returning({ title => 'A paper about the Foo Formation', paperId => 'p1' });
   my @hits;
   eval { @hits = fetch_hits('Foo Formation', $s2_ok, down_http()) };
   is($@, '', 'fetch_hits does not die when only one source fails but hits were still found');
@@ -267,6 +268,127 @@ sub down_http { StratHTTP->new(max_retries => 0, sleep => sub {}, transport => s
   my @hits;
   eval { @hits = fetch_hits('Foo Formation', down_http(), down_http()) };
   like($@, qr/no hits.*at least one search source failed/, 'fetch_hits dies when every source fails');
+}
+
+# fetch_hits: the name-presence pre-filter -- a hit whose title/text never
+# mentions the searched name (likely a spurious match on the standing
+# "fossils"/country/interval extra terms alone) is dropped before it ever
+# reaches judge_hit; a hit that does mention it survives.
+{
+  my $s2 = s2_returning(
+    { title => 'Sedimentology of the Foo Formation', paperId => 'p1' },      # mentions it -> kept
+    { title => 'An unrelated paper about fossils elsewhere', paperId => 'p2' }, # doesn't -> dropped
+  );
+  my @hits = fetch_hits('Foo Formation', $s2, xdd_returning());
+  is(scalar(@hits), 1, 'only the hit that actually mentions the name survives');
+  is($hits[0]{title}, 'Sedimentology of the Foo Formation');
+}
+
+# fetch_hits: filter_name overrides what the presence check looks for --
+# needed when $name has something OTHER than a rank word appended (e.g.
+# StratStep1b's interval-enriched retry query, "Foo Formation Maastrichtian")
+# so a genuine hit isn't wrongly rejected for not also stating that appended
+# extra verbatim (caught via t/search.t's live ladder scenario, 2026-09-29).
+{
+  my $s2 = s2_returning({ title => 'The Foo Formation of the region', paperId => 'p1' });
+  my @hits = fetch_hits('Foo Formation Maastrichtian', $s2, xdd_returning(), filter_name => 'Foo Formation');
+  is(scalar(@hits), 1, 'filter_name is checked instead of the full (interval-appended) search term');
+}
+
+# fetch_hits: the check strips a trailing rank word from the query term first
+# -- a hit that mentions the bare stem ("Aachen") but not the rank-appended
+# search string ("Aachen Formation") still counts as mentioning the name.
+{
+  my $s2 = s2_returning({ title => 'The Aachen sequence and its fauna', paperId => 'p1' });
+  my @hits = fetch_hits('Aachen Formation', $s2, xdd_returning());
+  is(scalar(@hits), 1, 'rank word is stripped before checking for the core stem');
+}
+
+# fetch_hits: the filter checks title+text together, and is case-insensitive.
+{
+  my $s2 = s2_returning({ title => 'A survey', abstract => 'This paper concerns the FOO FORMATION.', paperId => 'p1' });
+  my @hits = fetch_hits('Foo Formation', $s2, xdd_returning());
+  is(scalar(@hits), 1, 'checks text as well as title, case-insensitively');
+}
+
+# fetch_hits: diacritics are folded before comparing, so an accented query
+# matches an unaccented hit and vice versa (2026-09-29 user decision).
+{
+  my $s2 = s2_returning({ title => "Sedimentology of the Gres d'Annot Sandstone", paperId => 'p1' });
+  my @hits = fetch_hits("Grès d'Annot Formation", $s2, xdd_returning());
+  is(scalar(@hits), 1, 'accented query matches an unaccented hit');
+
+  my $s2b = s2_returning({ title => "Sedimentology of the Grès d'Annot Sandstone", paperId => 'p1' });
+  @hits = fetch_hits("Gres d'Annot Formation", $s2b, xdd_returning());
+  is(scalar(@hits), 1, 'unaccented query matches an accented hit');
+}
+
+# fetch_hits: a small edit-distance allowance absorbs a minor typo/OCR-style
+# slip in the hit's own text.
+{
+  my $s2 = s2_returning({ title => 'The Aachan Formation of Belgium', paperId => 'p1' }); # 1-letter slip
+  my @hits = fetch_hits('Aachen Formation', $s2, xdd_returning());
+  is(scalar(@hits), 1, 'one-letter slip within the fuzzy threshold still matches');
+}
+{
+  my $s2 = s2_returning({ title => 'The Hel Creek strata of Montana', paperId => 'p1' }); # dropped letter, 2 words
+  my @hits = fetch_hits('Hell Creek Formation', $s2, xdd_returning());
+  is(scalar(@hits), 1, 'fuzzy match works over a multi-word sliding window too');
+}
+
+# fetch_hits: the threshold is loose enough that "Aachenian"/"Aachen" (edit
+# distance 3, one word 9 letters long) counts as a match too (2026-09-29
+# user: "a name which is that close should count").
+{
+  my $s2 = s2_returning({ title => 'The Aachen Formation of Belgium', paperId => 'p1' });
+  my @hits = fetch_hits('Aachenian Formation', $s2, xdd_returning());
+  is(scalar(@hits), 1, '"Aachenian" search matches an "Aachen" hit within the looser threshold');
+}
+
+# fetch_hits: genuinely different names are still rejected -- the fuzzy
+# tolerance doesn't blur real distinctions, and very short names get no
+# fuzzy slop at all (even one edit could flip them into a different word).
+{
+  my $s2 = s2_returning({ title => 'A paper about the Berlin Formation', paperId => 'p1' });
+  my @hits = fetch_hits('Aachen Formation', $s2, xdd_returning());
+  is(scalar(@hits), 0, 'an unrelated name is still rejected despite fuzzy tolerance');
+}
+{
+  my $s2 = s2_returning({ title => 'The Red Formation of the region', paperId => 'p1' });
+  my @hits = fetch_hits('Bed Formation', $s2, xdd_returning());
+  is(scalar(@hits), 0, 'very short names (<4 chars) get zero fuzzy tolerance');
+}
+
+# fetch_hits: a hit with no title AND no text at all has nothing to check
+# against, so it's kept rather than filtered (judge_hit's own
+# sufficient_context check is what handles that case, not this filter).
+{
+  my $s2 = s2_returning({ paperId => 'p1' });
+  my @hits = fetch_hits('Foo Formation', $s2, xdd_returning());
+  is(scalar(@hits), 1, 'a hit with no title/text is not filtered out');
+}
+
+# fetch_hits: logs a FILTER line only when the pre-filter actually dropped
+# something.
+{
+  my $s2 = s2_returning(
+    { title => 'The Foo Formation', paperId => 'p1' },
+    { title => 'Something else entirely', paperId => 'p2' },
+  );
+  my $captured = '';
+  {
+    open(local *STDERR, '>', \$captured) or die "can't redirect STDERR: $!";
+    fetch_hits('Foo Formation', $s2, xdd_returning(), stratn_no => 9, given_name => 'Foo');
+  }
+  like($captured, qr/FILTER stratn_no=9 name="Foo" fetched=2 kept=1/, 'FILTER line logged when hits are dropped');
+}
+{
+  my $captured = '';
+  {
+    open(local *STDERR, '>', \$captured) or die "can't redirect STDERR: $!";
+    fetch_hits('Foo Formation', s2_returning({ title => 'The Foo Formation', paperId => 'p1' }), xdd_returning());
+  }
+  unlike($captured, qr/FILTER/, 'no FILTER line when nothing was dropped');
 }
 
 # fetch_hits: logs exactly one line per call (S2 and xDD are always queried

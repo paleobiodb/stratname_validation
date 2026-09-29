@@ -188,15 +188,50 @@ Modules in `lib/`, each with a test in `t/`, all runnable with no network:
   the conversation going into a follow-up `format`-constrained call).
 - `StratStep1` — Step 1's search-and-judge (Section 2/8), the first piece to actually use the
   LLM for literature judgment rather than a factual Q&A. `fetch_hits` combines `s2_search` +
-  `xdd_snippets` (S2 first). `judge_hit($ollama,$tools,$hit,%ctx)` runs a two-phase LLM
+  `xdd_snippets` (S2 first).
+  **Algorithmic name-presence pre-filter (2026-09-29 user decision):** before any hit reaches
+  `judge_hit`, `fetch_hits` drops any hit whose title+text shows no real trace of the name
+  being searched (`_hit_mentions_name`) -- built to address the query-enrichment cost
+  regression found the same day (a typo'd Step 2 candidate spelling that matches nothing real
+  can still rank back an unrelated hit purely because it shares the standing "fossils"/
+  country/interval extra terms, per `StratSources` above). `_core_stem` strips a trailing rank
+  word first (a paper might use a different one, or none); `filter_name` (an optional
+  `fetch_hits` param, always passed by `StratSearch::hits_for_candidate`) overrides what gets
+  checked when `$name` itself has something OTHER than a rank word appended, e.g. Step 1b's
+  interval-enriched retry query ("Foo Formation Maastrichtian") -- without it a genuine hit
+  would be wrongly rejected just for not also stating that interval verbatim. The comparison
+  itself is deliberately forgiving, not an exact-phrase check, per the user's own framing ("a
+  name which is that close should count"): both sides are diacritic-folded first
+  (`Unicode::Normalize::NFD` + strip `\p{NonspacingMark}`, so "Grès"/"Gres" compare equal),
+  then matched exactly or within a length-scaled Damerau-Levenshtein distance
+  (`Text::Levenshtein::Damerau::edistance`, roughly a third of the string's length, capped at
+  4, 0 below 4 characters) over a sliding window of consecutive haystack words the same count
+  as the name -- loosened specifically so "Aachenian"/"Aachen" (edit distance 3, 9 letters)
+  passes. A hit with no title/text at all is kept, not filtered (judge_hit's own
+  `sufficient_context` already covers that case). Logs a `FILTER stratn_no=... fetched=N
+  kept=M` STDERR line whenever anything was actually dropped. **Verified live (8 real groups /
+  12 names, local `llama3.1:8b`):** average hits judged per output row dropped from 3.92 to
+  1.5 (a 62% cut), and of 123 hits fetched across the run, only 21 (17%) survived to reach the
+  LLM at all -- this is a search-call-count-neutral, LLM-call-count-reducing change (the same
+  network searches still happen; fewer of their results get judged), which is where the real
+  token/time cost lives (see the Performance finding and the hits-judged investigation below).
+  `judge_hit($ollama,$tools,$hit,%ctx)` runs a two-phase LLM
   interaction per hit: phase A is a tool round (system+user prompt, `lookup_age` available)
   where the model identifies any interval(s) the hit references and looks up their real
   range rather than recalling one; phase B is a `format`-constrained follow-up call (no
   tools, per the note above) asking for a structured judgment —
   `sufficient_context`/`about_this_unit`/`country_match` (given/other/none)/
-  `country_mentioned`/`rank_stated_in_hit`/`notes` — with one corrective retry on malformed
-  output and a distinct `pipeline_error` (never a silent real classification) if that also
-  fails, per Section 7. The hit's age tier is computed in code from phase A's captured
+  `country_mentioned`/`rank_stated_in_hit`/`notes` — with up to two corrective retries (3
+  attempts total, `$MAX_JUDGMENT_ATTEMPTS`; raised from 1 retry/2 attempts, 2026-09-29 —
+  caught live: the local `llama3.1:8b` backend failed both attempts under the old limit,
+  producing a real `pipeline_error`, and local models are measurably less reliable at
+  schema-following than the Claude backend, so one more free attempt is a cheap trade against
+  losing a whole group to manual review) on malformed output, and a distinct `pipeline_error`
+  (never a silent real classification) if every attempt fails, per Section 7. The same raised
+  limit (as an independent per-module `$MAX_LLM_ATTEMPTS` constant, not shared state) applies
+  to `StratStep2`'s `generate_llm_candidates`/`_pick_best_candidate` and
+  `StratWrongCountry::judge_wrong_country_hit` below, for consistency. The hit's age tier is
+  computed in code from phase A's captured
   `lookup_age` tool results (union of every resolved interval's range — deliberately the
   broadest reasonable reading when a hit spans several named intervals), never from anything
   numeric the model writes in prose. `verify_step1(%args)` aggregates hit judgments: stops at

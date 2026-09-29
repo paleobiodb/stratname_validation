@@ -88,9 +88,9 @@ my %base_ctx = (name => 'Foo Formation', cc => 'FR', bottom => 90, top => 60,
   @c = generate_llm_candidates($o, name => 'Foo', country_name => 'France', rank_full => 'Formation');
   is(scalar @c, 1, 'recovers after one corrective retry');
 
-  ($o) = ollama_with(content_resp('nope'), content_resp('still nope'));
+  ($o) = ollama_with(content_resp('nope'), content_resp('still nope'), content_resp('nope again'));
   @c = generate_llm_candidates($o, name => 'Foo', country_name => 'France', rank_full => 'Formation');
-  is_deeply(\@c, [], 'malformed twice -> empty list, not fatal');
+  is_deeply(\@c, [], 'malformed on every attempt -> empty list, not fatal');
 
   ($o) = ollama_with(candidates_resp());
   @c = generate_llm_candidates($o, name => 'Foo', country_name => 'France', rank_full => 'Formation');
@@ -174,13 +174,13 @@ my %base_ctx = (name => 'Foo Formation', cc => 'FR', bottom => 90, top => 60,
   is(scalar @{ $r->{all_confirmed} }, 2, 'both confirmations recorded');
 }
 
-# (f) tie-break call malformed twice -> deterministic fallback (prefers the
-# clean tier-1 age match over the neutral/no-age one)
+# (f) tie-break call malformed on every attempt -> deterministic fallback
+# (prefers the clean tier-1 age match over the neutral/no-age one)
 {
   my ($o) = ollama_with(
     toolcall_resp('Campanian'), content_resp(), judgment_resp(),   # sibling A: tier 1
     content_resp(), judgment_resp(),                               # sibling B: neutral (no age)
-    content_resp('nope'), content_resp('still nope'),               # tie-break exhausted
+    content_resp('nope'), content_resp('still nope'), content_resp('nope again'), # tie-break exhausted
   );
   my $r = verify_step2(%base_ctx, bottom => 84, top => 71, ollama => $o,
     siblings => [{ name => 'Foo A', confirmed => 0 }, { name => 'Foo B', confirmed => 0 }],

@@ -18,7 +18,7 @@ sub db { StratIntervalDB->new(rows => [
   { interval_name => 'Late Cretaceous', bottom_age => 100,  top_age => 66, scale_no => 1 },
 ]) }
 
-sub s2_json  { JSON::PP::encode_json({ data => [ { title => 'A paper', paperId => 'p1' } ] }) }
+sub s2_json  { JSON::PP::encode_json({ data => [ { title => 'The Hell Creek Formation', paperId => 'p1' } ] }) }
 sub s2_empty { JSON::PP::encode_json({ data => [] }) }
 sub always_empty_xdd { StratHTTP->new(sleep => sub {}, transport => sub {
   { status => 200, content => JSON::PP::encode_json({ success => { data => [] } }) } }) }

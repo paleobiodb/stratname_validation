@@ -82,17 +82,23 @@ sub _wrong_country_prompt {
   . 'Respond with ONLY a JSON object: {"same_unit":true|false,"reasoning":"..."}.';
 }
 
+# Same rationale and value as StratStep1::$MAX_JUDGMENT_ATTEMPTS (kept as a
+# separate constant per module rather than a shared import, since it's a
+# small, independently-tunable value, not shared state).
+our $MAX_LLM_ATTEMPTS = 3;
+
 # judge_wrong_country_hit($ollama, $mismatch_entry, name=>, rank_full=>, bottom=>,
 #   top=>, given_country_name=>) -> { same_unit => bool, reasoning => string }
 #   | { pipeline_error => ... }
-# One corrective retry on malformed output (Section 7); still-malformed after
-# that is a distinct pipeline_error, never silently treated as same_unit=>false
-# (which would silently discard real evidence) or true (which would silently
-# fabricate a Wrong Country call).
+# Up to $MAX_LLM_ATTEMPTS - 1 corrective retries on malformed output (Section
+# 7; raised from 1 to 2, 2026-09-29 -- see StratStep1 for why); still-
+# malformed after every attempt is a distinct pipeline_error, never silently
+# treated as same_unit=>false (which would silently discard real evidence) or
+# true (which would silently fabricate a Wrong Country call).
 sub judge_wrong_country_hit {
   my ($ollama, $m, %c) = @_;
   my @msgs = ({ role => 'user', content => _wrong_country_prompt($m, %c) });
-  for my $attempt (1, 2) {
+  for my $attempt (1 .. $MAX_LLM_ATTEMPTS) {
     my $resp = eval { $ollama->chat(\@msgs, undef, format => $SAME_UNIT_SCHEMA) };
     unless ($@) {
       my $data = eval { JSON::PP->new->utf8->decode($resp->{message}{content} // '') };
@@ -103,7 +109,7 @@ sub judge_wrong_country_hit {
     push @msgs, { role => 'user', content =>
       'Respond again with ONLY a JSON object: {"same_unit":true|false,"reasoning":"..."}.' };
   }
-  return { pipeline_error => 'malformed same_unit judgment after retry' };
+  return { pipeline_error => "malformed same_unit judgment after $MAX_LLM_ATTEMPTS attempts" };
 }
 
 # determine_wrong_country(name, rank_full, bottom, top, given_country_name,
