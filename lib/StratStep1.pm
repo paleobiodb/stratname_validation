@@ -152,6 +152,10 @@ sub _hit_mentions_name {
 # StratSearch::hits_for_candidate) is passed straight through to both sources,
 # which append it (plus their own standing "fossils" term) as extra unquoted
 # keywords alongside the phrase-quoted name -- see StratSources for why.
+# `no_fossils => 1` drops that standing "fossils" term entirely (2026-09-29
+# user decision) -- StratSearch::hits_for_candidate's absolute last-resort
+# rung, for a hit that's genuinely about the unit but whose text never
+# happens to use that exact word.
 # Logs one line to STDERR per call recording stratn_no, the row's given name,
 # and the actual search term(s) used, including any extra_terms (S2 and xDD
 # are always queried with the identical terms here, so one line covers both --
@@ -191,12 +195,14 @@ sub fetch_hits {
   my $given_name  = $o{given_name} // $name;
   my $filter_name = $o{filter_name} // $name;
   my @extra_terms = @{ $o{extra_terms} || [] };
-  my $logged_terms = join(' ', $name, @extra_terms);
+  my $logged_terms = join(' ', $name, @extra_terms) . ($o{no_fossils} ? ' (no fossils term)' : '');
   print STDERR "QUERY stratn_no=$stratn_no name=\"$given_name\" terms=\"$logged_terms\"\n";
   my (@hits, $s2_ok, $xdd_ok);
-  my @s2 = eval { StratSources::s2_search($s2_http, $name, limit => $o{s2_limit} // 5, extra_terms => \@extra_terms) };
+  my @s2 = eval { StratSources::s2_search($s2_http, $name, limit => $o{s2_limit} // 5,
+    extra_terms => \@extra_terms, no_fossils => $o{no_fossils}) };
   if ($@) { warn "s2_search('$name') failed: $@" } else { $s2_ok = 1; push @hits, @s2 }
-  my @xdd = eval { StratSources::xdd_snippets($xdd_http, $name, limit => $o{xdd_limit} // 5, extra_terms => \@extra_terms) };
+  my @xdd = eval { StratSources::xdd_snippets($xdd_http, $name, limit => $o{xdd_limit} // 5,
+    extra_terms => \@extra_terms, no_fossils => $o{no_fossils}) };
   if ($@) { warn "xdd_snippets('$name') failed: $@" } else { $xdd_ok = 1; push @hits, @xdd }
   my $fetched = @hits;
   @hits = grep { _hit_mentions_name($_, $filter_name) } @hits;
@@ -298,24 +304,40 @@ our $MAX_JUDGMENT_ATTEMPTS = 3;
 # constrained generation first, then a targeted corrective retry naming
 # exactly what was wrong. A judgment that's still malformed after every
 # attempt gets pipeline_error => ... rather than silently defaulting to a
-# real classification.
+# real classification. Logs the actual bad content/error to STDERR on final
+# failure (2026-09-30 user: "I'd like to see an example" -- previously this
+# was discarded entirely, with only a generic message surviving into the
+# pipeline_error note).
 sub _final_judgment {
   my ($ollama, $transcript) = @_;
   my @msgs = (@$transcript, { role => 'user', content => _judgment_request() });
   for my $attempt (1 .. $MAX_JUDGMENT_ATTEMPTS) {
     my $resp  = eval { $ollama->chat(\@msgs, undef, format => $JUDGE_SCHEMA) };
     if (my $err = $@) {
-      return { pipeline_error => "judgment call failed: $err" } if $attempt == $MAX_JUDGMENT_ATTEMPTS;
+      if ($attempt == $MAX_JUDGMENT_ATTEMPTS) {
+        warn "judgment call failed on final attempt: $err\n";
+        return { pipeline_error => "judgment call failed: $err" };
+      }
       push @msgs, { role => 'user', content => "That failed ($err). Please try again." };
       next;
     }
     my $content = $resp->{message}{content} // '';
-    my $data    = eval { JSON::PP->new->utf8->decode($content) };
+    # Plain decode, NOT ->utf8 -- $content is already a decoded Perl string
+    # (StratOllama/StratClaude already ->utf8->decode'd the raw HTTP response
+    # bytes to get it), so decoding it AGAIN with ->utf8 misinterprets its
+    # already-decoded characters as raw bytes and fails on the first non-ASCII
+    # one. Root-caused 2026-09-30: every remaining "malformed judgment"
+    # pipeline_error in a live run involved a name with a diacritic (Viganvár,
+    # Ørsted Dal, Çalta, Ghïtra, Cô Nôi) -- the model's JSON was always
+    # perfectly well-formed; this double-decode was the actual bug.
+    my $data    = eval { JSON::PP->new->decode($content) };
     if ($data && _valid_judgment($data)) {
       return { map { $_ => $data->{$_} } @REQUIRED_JUDGMENT_FIELDS };
     }
-    return { pipeline_error => "malformed judgment output after $MAX_JUDGMENT_ATTEMPTS attempts" }
-      if $attempt == $MAX_JUDGMENT_ATTEMPTS;
+    if ($attempt == $MAX_JUDGMENT_ATTEMPTS) {
+      warn "malformed judgment content on final attempt: " . (length($content) ? $content : '(empty)') . "\n";
+      return { pipeline_error => "malformed judgment output after $MAX_JUDGMENT_ATTEMPTS attempts" };
+    }
     push @msgs, { role => 'assistant', content => $content };
     push @msgs, { role => 'user', content =>
       "Your response was missing or had invalid fields. Respond again with ONLY a "

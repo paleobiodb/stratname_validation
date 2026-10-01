@@ -168,7 +168,9 @@ sub generate_llm_candidates {
   for my $attempt (1 .. $MAX_LLM_ATTEMPTS) {
     my $resp = eval { $ollama->chat(\@msgs, undef, format => $CANDIDATES_SCHEMA) };
     unless ($@) {
-      my $data = eval { JSON::PP->new->utf8->decode($resp->{message}{content} // '') };
+      # Plain decode, not ->utf8 -- see StratStep1::_final_judgment for why
+      # (the content here is already a decoded Perl string, not raw bytes).
+      my $data = eval { JSON::PP->new->decode($resp->{message}{content} // '') };
       if ($data && ref $data->{candidates} eq 'ARRAY') {
         my @out = grep { defined $_->{spelling} && length $_->{spelling}
                           && lc($_->{spelling}) ne lc($c{name}) } @{ $data->{candidates} };
@@ -233,7 +235,8 @@ sub _pick_best_candidate {
   for my $attempt (1 .. $MAX_LLM_ATTEMPTS) {
     my $resp = eval { $ollama->chat(\@msgs, undef, format => $PICK_SCHEMA) };
     unless ($@) {
-      my $data = eval { JSON::PP->new->utf8->decode($resp->{message}{content} // '') };
+      # Plain decode, not ->utf8 -- see StratStep1::_final_judgment for why.
+      my $data = eval { JSON::PP->new->decode($resp->{message}{content} // '') };
       if ($data && defined $data->{chosen_spelling}) {
         my ($match) = grep { $_->{spelling} eq $data->{chosen_spelling} } @$confirmed;
         return $match if $match;

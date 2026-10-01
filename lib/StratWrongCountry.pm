@@ -101,7 +101,8 @@ sub judge_wrong_country_hit {
   for my $attempt (1 .. $MAX_LLM_ATTEMPTS) {
     my $resp = eval { $ollama->chat(\@msgs, undef, format => $SAME_UNIT_SCHEMA) };
     unless ($@) {
-      my $data = eval { JSON::PP->new->utf8->decode($resp->{message}{content} // '') };
+      # Plain decode, not ->utf8 -- see StratStep1::_final_judgment for why.
+      my $data = eval { JSON::PP->new->decode($resp->{message}{content} // '') };
       if ($data && exists $data->{same_unit}) {
         return { same_unit => ($data->{same_unit} ? 1 : 0), reasoning => $data->{reasoning} // '' };
       }

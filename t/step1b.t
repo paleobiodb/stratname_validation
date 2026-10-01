@@ -42,4 +42,23 @@ $r = search_with_interval_retry(name => 'Bar Member', bottom => 90, top => 60, d
 is_deeply($r, { hits => ['sibling-hit'], interval => 'Maastrichtian' },
   'works the same way for a Step 2 candidate spelling');
 
+# skip drops that many leading (narrowest) candidates first -- for a caller
+# that already tried the narrowest one itself
+@tried = ();
+$r = search_with_interval_retry(name => 'Foo Formation', bottom => 90, top => 60, db => $db,
+  skip => 1, search => sub { push @tried, $_[0]; () });
+is_deeply(\@tried, ['Foo Formation Campanian', 'Foo Formation Cenozoic'],
+  'skip=1 drops the narrowest (Maastrichtian), tries the rest');
+
+# max caps how many candidates are tried, applied after skip
+@tried = ();
+$r = search_with_interval_retry(name => 'Foo Formation', bottom => 90, top => 60, db => $db,
+  max => 1, search => sub { push @tried, $_[0]; () });
+is_deeply(\@tried, ['Foo Formation Maastrichtian'], 'max=1 caps at a single candidate');
+
+@tried = ();
+$r = search_with_interval_retry(name => 'Foo Formation', bottom => 90, top => 60, db => $db,
+  skip => 1, max => 1, search => sub { push @tried, $_[0]; () });
+is_deeply(\@tried, ['Foo Formation Campanian'], 'skip and max combine: drop the first, cap the rest');
+
 done_testing;

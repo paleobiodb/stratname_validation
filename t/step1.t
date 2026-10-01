@@ -30,11 +30,16 @@ sub toolcall_resp { my ($interval) = @_;
   { message => { role => 'assistant', content => '',
       tool_calls => [{ function => { name => 'lookup_age', arguments => { interval_name => $interval } } }] } } }
 sub content_resp { { message => { role => 'assistant', content => $_[0] } } }
+# Plain (character-level) encode, NOT JSON::PP::encode_json -- `content` here
+# simulates the model's own text, which `ollama_with`'s transport will UTF8-
+# byte-encode exactly ONCE (the real wire encoding); double-encoding it here
+# too would mangle any non-ASCII character before it ever reaches the code
+# under test (caught 2026-09-30 while testing the diacritic double-decode fix).
 sub judgment_resp {
   my (%f) = @_;
   my %d = (sufficient_context => JSON::PP::true, about_this_unit => JSON::PP::true,
             country_match => 'given', country_mentioned => '', rank_stated_in_hit => '', notes => 'ok', %f);
-  return content_resp(JSON::PP::encode_json(\%d));
+  return content_resp(JSON::PP->new->encode(\%d));
 }
 
 my $hit = { source => 's2', title => 'The Foo Formation', venue => 'J. Geol.', year => 2020,
@@ -74,6 +79,23 @@ my %ctx = (name => 'Foo Formation', country_name => 'France', country_terms => [
                        content_resp('nope, still not it'));
   my $j = judge_hit($o, $tools, $hit, %ctx);
   ok($j->{pipeline_error}, 'malformed on every attempt -> pipeline_error') or diag explain $j;
+}
+
+# judge_hit: a non-ASCII character in the model's own response (e.g. a
+# diacritic in a place name it echoes back in `notes`) must not be mistaken
+# for malformed JSON. Root-caused live 2026-09-30: every remaining
+# "malformed judgment" pipeline_error in a real run involved a diacritic
+# (Viganvár, Ørsted Dal, Çalta, Ghïtra, Cô Nôi) -- the model's JSON was
+# always well-formed; a double UTF-8 decode (StratOllama already decodes the
+# wire bytes once; re-decoding the resulting Perl string with ->utf8 again
+# misreads its already-decoded characters as raw bytes) was the real bug.
+{
+  my $o = ollama_with(content_resp('no age mentioned here'),
+                       judgment_resp(notes => "Confirms the Viganv\x{e1}r Limestone, in Hungary."));
+  my $j = judge_hit($o, $tools, $hit, %ctx);
+  ok(!$j->{pipeline_error}, 'a diacritic in the model\'s own response is not mistaken for malformed JSON')
+    or diag explain $j;
+  is($j->{notes}, "Confirms the Viganv\x{e1}r Limestone, in Hungary.", 'the accented text round-trips intact');
 }
 
 # verify_step1: no age stated -> neutral (tier undef), still confirms Valid

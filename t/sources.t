@@ -47,4 +47,21 @@ like($url, qr/term=Hell\+Creek\+Formation\+fossils\+United\+States\+Maastrichtia
              |term=Hell%20Creek%20Formation%20fossils%20United%20States%20Maastrichtian/x,
   'xdd_snippets appends extra_terms after "fossils"');
 
+# no_fossils => 1 omits the standing "fossils" term entirely.
+s2_search(http_with('s2_search.json', \$url), 'Hell Creek Formation', no_fossils => 1);
+like($url, qr/query=%22Hell\+Creek\+Formation%22(&|$)|query=%22Hell%20Creek%20Formation%22(&|$)/,
+  's2_search: no_fossils omits "fossils" (and no trailing space in the query param)');
+unlike($url, qr/fossils/, 's2_search: no_fossils really has no "fossils" anywhere');
+
+xdd_snippets(http_with('xdd_empty.json', \$url), 'Hell Creek Formation', no_fossils => 1);
+like($url, qr/term=Hell\+Creek\+Formation(&|$)|term=Hell%20Creek%20Formation(&|$)/,
+  'xdd_snippets: no_fossils omits "fossils"');
+unlike($url, qr/fossils/, 'xdd_snippets: no_fossils really has no "fossils" anywhere');
+
+# no_fossils with extra_terms still present -- just "fossils" itself dropped.
+s2_search(http_with('s2_search.json', \$url), 'Hell Creek Formation',
+  no_fossils => 1, extra_terms => ['United States']);
+unlike($url, qr/fossils/, 'no_fossils drops "fossils" even when extra_terms are also given');
+like($url, qr/United/, '...but extra_terms are still appended');
+
 done_testing;

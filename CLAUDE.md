@@ -122,7 +122,8 @@ Modules in `lib/`, each with a test in `t/`, all runnable with no network:
   present (both rank on term overlap, per the user's own description of their behavior), so
   this only narrows/ranks results and never strictly excludes a hit for lacking one of these
   words. `StratSearch::hits_for_candidate` (below) is what actually decides what goes into
-  `extra_terms` for a given search.
+  `extra_terms` for a given search. `no_fossils => 1` (2026-09-29 user decision) omits the
+  standing "fossils" term entirely, for `hits_for_candidate`'s absolute-last-resort rung.
 - `t/fixtures/xdd_*.json` are real captures. `s2_search.json` is hand-written from the
   documented shape (unauthenticated capture got HTTP 429); replace with a real capture.
 - `StratIntervalDB` — the interval-age lookup (Section 11 Q3), backed by MariaDB's
@@ -160,10 +161,14 @@ Modules in `lib/`, each with a test in `t/`, all runnable with no network:
   `StratOllama` client and returns the schema list to pass as `tools` — the one call needed
   to get a working `lookup_age` tool.
 - `StratStep1b` — the interval-enriched retry (Section 2 Step 1b). `candidate_intervals`
-  is the reverse lookup; `search_with_interval_retry(name,bottom,top,db,search)` tries
-  "$name $interval" for each candidate (narrowest span first) via an injected `search`
-  callback, stopping at the first hit — reusable as-is for retrying a Step 2 misspelling
-  candidate, not just the original name.
+  is the reverse lookup (returns `()` rather than dying if `$db` itself is undef — a caller
+  with no interval database available at all, e.g. `StratSearch::hits_for_candidate` with no
+  `db` option, 2026-09-29); `search_with_interval_retry(name,bottom,top,db,search,
+  skip=>0, max=>undef)` tries "$name $interval" for each candidate (narrowest span first) via
+  an injected `search` callback, stopping at the first hit — reusable as-is for retrying a
+  Step 2 misspelling candidate, not just the original name. `skip`/`max` (2026-09-29 user
+  decision: "tune down the interval-sweep fan-out") let a caller drop leading candidates
+  already tried elsewhere and cap how many it tries at all — see `StratSearch` below for why.
 - `StratOllama` — plain `/api/chat` client (no pacing/backoff; local calls are cheap and
   unrate-limited, per Section 7, unlike `StratHTTP`) plus a tool-calling loop: `run()` sends
   messages+tools, dispatches any `tool_calls` in the response to a `register_tool`-registered
@@ -230,7 +235,26 @@ Modules in `lib/`, each with a test in `t/`, all runnable with no network:
   (never a silent real classification) if every attempt fails, per Section 7. The same raised
   limit (as an independent per-module `$MAX_LLM_ATTEMPTS` constant, not shared state) applies
   to `StratStep2`'s `generate_llm_candidates`/`_pick_best_candidate` and
-  `StratWrongCountry::judge_wrong_country_hit` below, for consistency. The hit's age tier is
+  `StratWrongCountry::judge_wrong_country_hit` below, for consistency.
+  **Real root cause found and fixed (2026-09-30), not a model-quality issue after all:** a
+  full 378-group sample run still had 8% `pipeline_error` after the attempt-count raise above;
+  added logging to capture the actual malformed content on final failure (previously
+  discarded entirely) and found the model's JSON was always perfectly well-formed —
+  EVERY remaining case involved a name with a diacritic (Viganvár, Ørsted Dal, Çalta, Ghïtra,
+  Cô Nôi). The real bug: `StratOllama`/`StratClaude` already decode the raw HTTP response
+  bytes with `JSON::PP->new->utf8->decode(...)`, so `$resp->{message}{content}` is already a
+  proper, character-decoded Perl string by the time it reaches `_final_judgment` (and the
+  identical `generate_llm_candidates`/`_pick_best_candidate`/`judge_wrong_country_hit` call
+  sites) — decoding THAT string again with `->utf8->decode` misreads its already-decoded
+  non-ASCII characters as raw bytes and throws "malformed UTF-8 character" the instant the
+  model's own JSON contains one (e.g. echoing an accented place name back in `notes`). Fixed
+  by dropping `->utf8` on this second, inner decode (plain `JSON::PP->new->decode(...)`) in
+  all four places. Re-running `--retry-errors` on the only two groups still failing after the
+  fix (Viganvár, Ørsted Dal) resolved both immediately — full sample run finished at **0
+  pipeline_error rows** (down from 36, 8.0%). A test helper bug in `t/step1.t`'s own
+  `judgment_resp` had the identical double-encode problem on the way IN (fixed to a plain,
+  non-`->utf8` inner encode, since `ollama_with`'s transport already does the one real
+  UTF8-byte encode that simulates the wire). The hit's age tier is
   computed in code from phase A's captured
   `lookup_age` tool results (union of every resolved interval's range — deliberately the
   broadest reasonable reading when a hit spans several named intervals), never from anything
@@ -348,18 +372,31 @@ connections) both up. No remaining environment blockers for Phase 3's LLM/DB orc
   that's empty, the Step 1b interval-enriched retry. Anything that needs to search a
   candidate spelling "the same way Step 1 does" should use this rather than reimplementing
   the combo.
-  **Term ladder (2026-09-28 user decision, on top of `StratSources`' own "fossils" term
-  above):** the FIRST query for any candidate also asks for `country_name` and the narrowest
-  age interval overlapping `bottom`/`top` (via `StratStep1b::candidate_intervals`) as
-  `extra_terms` — maximally specific, to cut down homonym/irrelevant noise before an LLM ever
-  has to look at a hit. If that finds nothing, drops back to the bare name+fossils query
-  before giving up (a genuine hit's text might just not happen to state the country or
-  interval explicitly) — only THEN, if that's also empty, falls through to the original Step
-  1b sweep over every other candidate interval (unchanged, no country term there, since
-  country alone already had its own dedicated attempt). This is a search-call-count increase
-  (up to 2 extra HTTP GETs per candidate over the old bare-only search), not an LLM-call
-  increase — the goal is fewer, more relevant hits reaching `judge_hit` at all, which is where
-  the real (token) cost lives.
+  **Term ladder (2026-09-28/29 user decisions, on top of `StratSources`' own "fossils" term
+  above), most specific first, each rung tried only if the previous one came up empty:**
+  1) candidate name + `country_name` + narrowest overlapping age interval (via
+  `StratStep1b::candidate_intervals`) + fossils — maximally specific, to cut down
+  homonym/irrelevant noise before an LLM ever has to look at a hit; 2) bare candidate
+  name + fossils — a genuine hit's text might just not happen to state the country or
+  interval explicitly; 3) Step 1b's sweep over OTHER candidate intervals (no country term —
+  that's rung 4), now skipping the narrowest (already tried in rung 1) and capped at
+  `$MAX_INTERVAL_SWEEP` (2) further candidates rather than every single overlapping interval
+  unconditionally — **tuned down 2026-09-29** after a real, live pipeline failure: a broad
+  given age range can overlap 8+ named intervals, each one a full extra search-source round
+  trip, and during a real 378-group sample run that volume (measured: ~19 search queries/name
+  on average) was enough to exhaust Semantic Scholar's rate-limit retry budget and turn into
+  real `pipeline_error` rows; 4) candidate name + `country_name` alone, no interval at all —
+  distinct from rung 1 (which always paired country WITH the narrowest interval), since a hit
+  might state the country but not fit neatly into any candidate interval name, or the rung-3
+  sweep may have been capped before reaching the one it does fit; 5) the bare candidate name
+  with NO extra terms at all, not even the standing "fossils" term
+  (`fetch_hits(...,no_fossils=>1)`, `StratSources`' `no_fossils` option) — absolute last
+  resort, unconditional even with zero country/age context, since a hit can be genuinely
+  about the unit without its text ever using that exact word. Worst case is now a bounded 6
+  `fetch_hits` calls (12 HTTP requests) per candidate spelling, down from unbounded. This is a
+  search-call-count change, not an LLM-call-count increase — the goal throughout is fewer,
+  more relevant hits reaching `judge_hit` at all, which is where the real (token/time) cost
+  lives.
 - `StratPositionalModifier` — the both-forms search and swapped-prefix check (Section 3).
   `check_both_forms` first checks the known-exceptions flat file (`load_exceptions`/
   `save_exceptions`/`add_exception` — JSON, case-insensitive exact-name lookup, starts empty
