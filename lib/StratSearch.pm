@@ -31,12 +31,12 @@ our $MAX_INTERVAL_SWEEP = 2;
 # Term ladder (2026-09-28/29 user decisions), most specific query first, each
 # rung tried only if the previous one came up empty:
 #   1. candidate name + `country_name` + narrowest overlapping age interval
-#      (via StratStep1b::candidate_intervals) + fossils -- maximally specific,
-#      to cut homonym/irrelevant noise before an LLM ever sees a hit. Neither
-#      source requires every query word to be present (both rank on term
-#      overlap), so asking for more is normally safe.
-#   2. bare candidate name + fossils -- a genuine hit's text might just not
-#      happen to state the country or interval explicitly.
+#      (via StratStep1b::candidate_intervals) -- maximally specific, to cut
+#      homonym/irrelevant noise before an LLM ever sees a hit. Neither source
+#      requires every query word to be present (both rank on term overlap),
+#      so asking for more is normally safe.
+#   2. bare candidate name, no extra terms at all -- a genuine hit's text
+#      might just not happen to state the country or interval explicitly.
 #   3. Step 1b's sweep over OTHER candidate intervals (no country term -- that
 #      has its own dedicated rung below), skipping the narrowest (already
 #      tried in rung 1) and capped at $MAX_INTERVAL_SWEEP further candidates
@@ -50,12 +50,9 @@ our $MAX_INTERVAL_SWEEP = 2;
 #      a hit might state the country but not fit neatly into any candidate
 #      interval name, or the rung-3 sweep may have been capped before
 #      reaching the one it does fit.
-#   5. the bare candidate name with NO extra terms at all, not even the
-#      standing "fossils" term (`fetch_hits(..., no_fossils => 1)`) --
-#      absolute last resort, unconditional (tried even with no country/age
-#      context at all): a hit can be genuinely about the unit without its
-#      text ever using that exact word.
-# Only if every rung is empty does this give up (empty list).
+# Only if every rung is empty does this give up (empty list). (A standing
+# "fossils" term used to be added to every query here too, on top of this
+# ladder; removed 2026-10-06, user decision.)
 sub hits_for_candidate {
   my ($cand, %o) = @_;
   my $country = (defined $o{country_name} && length $o{country_name}) ? $o{country_name} : undef;
@@ -96,11 +93,7 @@ sub hits_for_candidate {
     return @hits if @hits;
   }
 
-  # Absolute last resort: the bare name, no "fossils" term, no extra terms at
-  # all (2026-09-29 user decision) -- a genuine hit's text might simply never
-  # use that exact word.
-  return fetch_hits($cand, $o{s2_http}, $o{xdd_http}, stratn_no => $o{stratn_no},
-    given_name => $o{given_name}, filter_name => $cand, no_fossils => 1);
+  return ();
 }
 
 1;

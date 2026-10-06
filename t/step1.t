@@ -457,9 +457,9 @@ sub down_http { StratHTTP->new(max_retries => 0, sleep => sub {}, transport => s
   }
   like($captured, qr/terms="Hell Creek Formation United States Maastrichtian"/,
     'log line includes extra_terms after the base term');
-  like($s2_url, qr/fossils.*United\+States.*Maastrichtian|fossils.*United%20States.*Maastrichtian/,
+  like($s2_url, qr/United\+States.*Maastrichtian|United%20States.*Maastrichtian/,
     'extra_terms reach the real s2_search call');
-  like($xdd_url, qr/fossils.*United\+States.*Maastrichtian|fossils.*United%20States.*Maastrichtian/,
+  like($xdd_url, qr/United\+States.*Maastrichtian|United%20States.*Maastrichtian/,
     'extra_terms reach the real xdd_snippets call');
 }
 

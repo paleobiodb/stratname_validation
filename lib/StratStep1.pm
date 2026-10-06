@@ -150,21 +150,15 @@ sub _hit_mentions_name {
 # just for not also stating that interval verbatim in its own text.
 # `extra_terms` (e.g. country name, age interval -- built by
 # StratSearch::hits_for_candidate) is passed straight through to both sources,
-# which append it (plus their own standing "fossils" term) as extra unquoted
-# keywords alongside the phrase-quoted name -- see StratSources for why.
-# `no_fossils => 1` drops that standing "fossils" term entirely (2026-09-29
-# user decision) -- StratSearch::hits_for_candidate's absolute last-resort
-# rung, for a hit that's genuinely about the unit but whose text never
-# happens to use that exact word.
+# which append it as extra unquoted keywords alongside the phrase-quoted name
+# -- see StratSources for why.
 # Logs one line to STDERR per call recording stratn_no, the row's given name,
 # and the actual search term(s) used, including any extra_terms (S2 and xDD
 # are always queried with the identical terms here, so one line covers both --
 # per the user's own framing, 2026-09-28: "if the same terms are used to query
 # both sources, only one line need be written"). `stratn_no`/`given_name` are
 # optional (default to ''/the term itself) so direct/test callers that don't
-# care about the log don't need to supply them. The standing "fossils" term
-# itself is NOT repeated in the log line (same constant on every single call,
-# not name-specific information worth logging).
+# care about the log don't need to supply them.
 # A failure on just ONE source is logged (warn) and doesn't stop the other from
 # being tried -- a single name's search shouldn't abort a 27,000-name batch
 # run over a one-source hiccup, AS LONG AS it still comes back with real hits.
@@ -195,14 +189,14 @@ sub fetch_hits {
   my $given_name  = $o{given_name} // $name;
   my $filter_name = $o{filter_name} // $name;
   my @extra_terms = @{ $o{extra_terms} || [] };
-  my $logged_terms = join(' ', $name, @extra_terms) . ($o{no_fossils} ? ' (no fossils term)' : '');
+  my $logged_terms = join(' ', $name, @extra_terms);
   print STDERR "QUERY stratn_no=$stratn_no name=\"$given_name\" terms=\"$logged_terms\"\n";
   my (@hits, $s2_ok, $xdd_ok);
   my @s2 = eval { StratSources::s2_search($s2_http, $name, limit => $o{s2_limit} // 5,
-    extra_terms => \@extra_terms, no_fossils => $o{no_fossils}) };
+    extra_terms => \@extra_terms) };
   if ($@) { warn "s2_search('$name') failed: $@" } else { $s2_ok = 1; push @hits, @s2 }
   my @xdd = eval { StratSources::xdd_snippets($xdd_http, $name, limit => $o{xdd_limit} // 5,
-    extra_terms => \@extra_terms, no_fossils => $o{no_fossils}) };
+    extra_terms => \@extra_terms) };
   if ($@) { warn "xdd_snippets('$name') failed: $@" } else { $xdd_ok = 1; push @hits, @xdd }
   my $fetched = @hits;
   @hits = grep { _hit_mentions_name($_, $filter_name) } @hits;

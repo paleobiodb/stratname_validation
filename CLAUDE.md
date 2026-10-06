@@ -118,16 +118,16 @@ Modules in `lib/`, each with a test in `t/`, all runnable with no network:
 - `StratSources` — `s2_search` (phrase-quoted title/abstract search) and `xdd_snippets`
   (full-text), both returning normalized hits `{source,title,text,authors,venue,year,doi,url}`.
   The Semantic Scholar key is read from env `S2_API_KEY`; never hardcode or commit it.
-  **Query enrichment (2026-09-28 user decision):** every query from both sources also
-  includes the fixed word "fossils" (these are all units fossils were found in; the word
-  should appear in almost every genuinely relevant paper's abstract) plus an optional
-  `extra_terms` list, appended as separate, UNQUOTED terms alongside the phrase-quoted name
-  -- never folded into the phrase itself. Neither source requires every query word to be
+  **Query enrichment (2026-09-28 user decision):** every query from both sources also takes an
+  optional `extra_terms` list, appended as separate, UNQUOTED terms alongside the phrase-quoted
+  name -- never folded into the phrase itself. Neither source requires every query word to be
   present (both rank on term overlap, per the user's own description of their behavior), so
   this only narrows/ranks results and never strictly excludes a hit for lacking one of these
   words. `StratSearch::hits_for_candidate` (below) is what actually decides what goes into
-  `extra_terms` for a given search. `no_fossils => 1` (2026-09-29 user decision) omits the
-  standing "fossils" term entirely, for `hits_for_candidate`'s absolute-last-resort rung.
+  `extra_terms` for a given search. (2026-09-28: also added a standing "fossils" term to every
+  query on top of `extra_terms`, on the theory that it should appear in almost every genuinely
+  relevant paper's abstract; removed again 2026-10-06, user decision -- "does not appear to be
+  a good idea.")
 - `t/fixtures/xdd_*.json` are real captures. `s2_search.json` is hand-written from the
   documented shape (unauthenticated capture got HTTP 429); replace with a real capture.
 - `StratIntervalDB` — the interval-age lookup (Section 11 Q3), backed by MariaDB's
@@ -399,14 +399,13 @@ connections) both up. No remaining environment blockers for Phase 3's LLM/DB orc
   that's empty, the Step 1b interval-enriched retry. Anything that needs to search a
   candidate spelling "the same way Step 1 does" should use this rather than reimplementing
   the combo.
-  **Term ladder (2026-09-28/29 user decisions, on top of `StratSources`' own "fossils" term
-  above), most specific first, each rung tried only if the previous one came up empty:**
-  1) candidate name + `country_name` + narrowest overlapping age interval (via
-  `StratStep1b::candidate_intervals`) + fossils — maximally specific, to cut down
-  homonym/irrelevant noise before an LLM ever has to look at a hit; 2) bare candidate
-  name + fossils — a genuine hit's text might just not happen to state the country or
+  **Term ladder (2026-09-28/29 user decisions), most specific first, each rung tried only if
+  the previous one came up empty:** 1) candidate name + `country_name` + narrowest overlapping
+  age interval (via `StratStep1b::candidate_intervals`) — maximally specific, to cut down
+  homonym/irrelevant noise before an LLM ever has to look at a hit; 2) the bare candidate name,
+  no extra terms at all — a genuine hit's text might just not happen to state the country or
   interval explicitly; 3) Step 1b's sweep over OTHER candidate intervals (no country term —
-  that's rung 4), now skipping the narrowest (already tried in rung 1) and capped at
+  that's rung 4), skipping the narrowest (already tried in rung 1) and capped at
   `$MAX_INTERVAL_SWEEP` (2) further candidates rather than every single overlapping interval
   unconditionally — **tuned down 2026-09-29** after a real, live pipeline failure: a broad
   given age range can overlap 8+ named intervals, each one a full extra search-source round
@@ -415,15 +414,13 @@ connections) both up. No remaining environment blockers for Phase 3's LLM/DB orc
   real `pipeline_error` rows; 4) candidate name + `country_name` alone, no interval at all —
   distinct from rung 1 (which always paired country WITH the narrowest interval), since a hit
   might state the country but not fit neatly into any candidate interval name, or the rung-3
-  sweep may have been capped before reaching the one it does fit; 5) the bare candidate name
-  with NO extra terms at all, not even the standing "fossils" term
-  (`fetch_hits(...,no_fossils=>1)`, `StratSources`' `no_fossils` option) — absolute last
-  resort, unconditional even with zero country/age context, since a hit can be genuinely
-  about the unit without its text ever using that exact word. Worst case is now a bounded 6
-  `fetch_hits` calls (12 HTTP requests) per candidate spelling, down from unbounded. This is a
-  search-call-count change, not an LLM-call-count increase — the goal throughout is fewer,
+  sweep may have been capped before reaching the one it does fit. Worst case is now a bounded
+  5 `fetch_hits` calls (10 HTTP requests) per candidate spelling, down from unbounded. This is
+  a search-call-count change, not an LLM-call-count increase — the goal throughout is fewer,
   more relevant hits reaching `judge_hit` at all, which is where the real (token/time) cost
-  lives.
+  lives. (A fifth, absolute-last-resort "no fossils term" rung existed 2026-09-29 through
+  2026-10-06, back when every query also carried a standing "fossils" term -- removed along
+  with that term, since without it the rung was identical to rung 2.)
 - `StratPositionalModifier` — the both-forms search and swapped-prefix check (Section 3).
   `check_both_forms` first checks the known-exceptions flat file (`load_exceptions`/
   `save_exceptions`/`add_exception` — JSON, case-insensitive exact-name lookup, starts empty

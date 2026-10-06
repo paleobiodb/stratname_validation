@@ -23,7 +23,7 @@ sub s2_empty { JSON::PP::encode_json({ data => [] }) }
 sub always_empty_xdd { StratHTTP->new(sleep => sub {}, transport => sub {
   { status => 200, content => JSON::PP::encode_json({ success => { data => [] } }) } }) }
 
-# --- full query (name + country + narrowest interval + fossils) succeeds first try ---
+# --- full query (name + country + narrowest interval) succeeds first try ---
 {
   my @urls;
   my $s2 = StratHTTP->new(sleep => sub {}, transport => sub {
@@ -36,7 +36,7 @@ sub always_empty_xdd { StratHTTP->new(sleep => sub {}, transport => sub {
   is(scalar(@urls), 1, 'only one s2 query was needed');
 }
 
-# --- full query empty, drops back to bare name+fossils and succeeds ---
+# --- full query empty, drops back to the bare name and succeeds ---
 {
   my @urls;
   my $s2 = StratHTTP->new(sleep => sub {}, transport => sub {
@@ -78,7 +78,7 @@ sub always_empty_xdd { StratHTTP->new(sleep => sub {}, transport => sub {
     bottom => 68, top => 66, db => $db4, country_name => 'United States');
   is(scalar(@hits), 0);
   # enriched(1) + bare(1) + sweep capped at 2 (Late Cretaceous, Cretaceous -- Mesozoic never reached) + country-alone(1)
-  is(scalar(@urls), 6, 'sweep capped at MAX_INTERVAL_SWEEP=2, plus country-alone, plus the final no-fossils rung');
+  is(scalar(@urls), 5, 'sweep capped at MAX_INTERVAL_SWEEP=2, plus the final country-alone rung');
   ok(!(grep { /Mesozoic/ } @urls), 'Mesozoic (past the cap) is never tried');
 }
 
@@ -95,33 +95,9 @@ sub always_empty_xdd { StratHTTP->new(sleep => sub {}, transport => sub {
   is(scalar(@urls), 4, 'enriched, bare, sweep (Late Cretaceous), then country alone');
 }
 
-# --- absolute last resort: no fossils term at all, once every other rung is empty ---
-{
-  my @urls;
-  my $s2 = StratHTTP->new(sleep => sub {}, transport => sub {
-    push @urls, $_[0];
-    { status => 200, content => (index($_[0], 'fossils') < 0) ? s2_json() : s2_empty() } });
-  my @hits = hits_for_candidate('Hell Creek Formation', s2_http => $s2, xdd_http => always_empty_xdd(),
-    bottom => 68, top => 66, db => db(), country_name => 'United States');
-  is(scalar(@hits), 1, 'the final no-fossils rung finds the hit');
-  is(scalar(@urls), 5, 'enriched, bare, sweep, country alone, then no-fossils');
-  unlike($urls[-1], qr/fossils/, 'the last attempt really has no "fossils" term');
-}
-
-# --- with no db/bottom/top/country at all, the no-fossils rung still gets a
-# chance (StratStep1b::candidate_intervals tolerates an undef $db rather than
-# dying, and search_with_interval_retry then finds nothing to sweep) ---
-{
-  my @urls;
-  my $s2 = StratHTTP->new(sleep => sub {}, transport => sub {
-    push @urls, $_[0];
-    { status => 200, content => (index($_[0], 'fossils') < 0) ? s2_json() : s2_empty() } });
-  my @hits = hits_for_candidate('Hell Creek Formation', s2_http => $s2, xdd_http => always_empty_xdd());
-  is(scalar(@hits), 1, 'no-fossils rung reached even with zero country/age context');
-  is(scalar(@urls), 2, 'bare query, then no-fossils (no db -> no sweep, no country -> no country-alone rung)');
-}
-
-# --- no country_name/db given -- no extra terms, no ladder, just the bare query ---
+# --- no country_name/db given -- no extra terms, no ladder, just the bare
+# query (StratStep1b::candidate_intervals tolerates an undef $db rather than
+# dying -- just returns no candidates) ---
 {
   my @urls;
   my $s2 = StratHTTP->new(sleep => sub {}, transport => sub { push @urls, $_[0]; { status => 200, content => s2_json() } });
