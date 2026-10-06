@@ -115,6 +115,46 @@ my %base_ctx = (name => 'Foo Formation', cc => 'FR', bottom => 90, top => 60,
   is($r->{source}, 'suffix_fastpath');
 }
 
+# (a2) root-plus-rocktype: a bare CONFIRMED sibling (the "root") plus this
+# name being that root with one trailing generic rock-type word is Valid,
+# not Misspelling -- there's nothing to correct (2026-10-06 user decision,
+# from real concept 16685: "Roblin" confirmed valid, "Roblin Beds" and its
+# German translation "Roblin Schichten" should be Valid too, not
+# Misspelling). No search, no LLM call.
+{
+  my $o = StratOllama->new(transport => sub { die "should never be called\n" });
+  my $r = verify_step2(%base_ctx, ollama => $o,
+    siblings => [{ name => 'Foo', confirmed => 1 }],
+    suffix_classes => [['Formation', 'Fm']],
+    hits_for => sub { die "should never be called\n" });
+  is($r->{status}, 'valid', '"Foo Formation" with bare confirmed sibling "Foo" -> Valid');
+  is($r->{source}, 'root_plus_rocktype');
+  is($r->{matched_sibling}, 'Foo');
+}
+
+# (a3) same rule, reversed: THIS name is the bare root, and the confirmed
+# sibling carries the rock-type word.
+{
+  my $o = StratOllama->new(transport => sub { die "should never be called\n" });
+  my $r = verify_step2(%base_ctx, name => 'Foo', ollama => $o,
+    siblings => [{ name => 'Foo Formation', confirmed => 1 }],
+    suffix_classes => [['Formation', 'Fm']],
+    hits_for => sub { die "should never be called\n" });
+  is($r->{status}, 'valid', 'reversed: bare "Foo" with confirmed "Foo Formation" sibling -> Valid');
+  is($r->{source}, 'root_plus_rocktype');
+}
+
+# (a4) a German rock-type word (suffix_classes pools every language's
+# generic word list) works the same way as the English one.
+{
+  my $o = StratOllama->new(transport => sub { die "should never be called\n" });
+  my $r = verify_step2(%base_ctx, name => 'Roblin Schichten', ollama => $o,
+    siblings => [{ name => 'Roblin', confirmed => 1 }],
+    suffix_classes => [['Beds', 'Schichten']],
+    hits_for => sub { die "should never be called\n" });
+  is($r->{status}, 'valid', '"Roblin Schichten" (German) with bare confirmed "Roblin" -> Valid');
+}
+
 # (b) a sibling's literal spelling is searched and confirms. The row's rank is
 # appended for the search query itself (the literature writes "Foo Fm Alt
 # Formation", not the bare rank-stripped input form), but the reported

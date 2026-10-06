@@ -8,6 +8,10 @@ package StratStep2;
 # same real-world unit, not just attested somewhere.
 #
 # Candidate sources, cheapest/most-trusted first:
+#   -1. Root-plus-rock-type check: a CONFIRMED sibling that's this name with
+#       (or without) one trailing generic rock-type/unit word -- instant
+#       VALID (not Misspelling: there's nothing to correct), no search at
+#       all (2026-10-06 user decision).
 #   0. Suffix fast path: a CONFIRMED sibling differing by exactly one known
 #      suffix -- instant Misspelling, no search at all (Section 2/11 Q13).
 #   1. Every concept-group sibling's literal spelling, tried as a full
@@ -56,6 +60,35 @@ sub suffix_fastpath_misspelling {
     }
   }
   return undef;
+}
+
+# _is_root_plus_rocktype($name, $root, \@suffix_classes) -> true if $name is
+# exactly $root plus one trailing generic rock-type/unit word from
+# @suffix_classes (e.g. "Roblin" + "Beds" -> "Roblin Beds", or the German
+# equivalent "Roblin" + "Schichten" -> "Roblin Schichten" -- suffix_classes
+# already pools each language's generic/lithology words, Section 11 Q13), or
+# vice versa ($root carries the word and $name is the bare stem). 2026-10-06
+# user decision, from a real example (concept 16685: "Roblin" confirmed
+# Valid via real search, siblings "Roblin Beds" and "Roblin Schichten" (its
+# German translation) were landing as Misspelling via the full
+# sibling-search path): "if the root name is valid, then any name composed
+# of the root plus rock-type words is also valid" -- this is NOT a
+# correction (there's no "wrong" spelling to fix), just the same name
+# optionally decorated with a descriptor word, so it's Valid, not
+# Misspelling. Deliberately only ONE trailing word (no recursive multi-word
+# stacking, e.g. "Foo Clay Formation") -- not asked for.
+sub _is_root_plus_rocktype {
+  my ($name, $root, $classes) = @_;
+  return 0 unless defined $name && defined $root && $classes && @$classes;
+  for my $class (@$classes) {
+    for my $word (@$class) {
+      my $stem = _strip_suffix($name, $word);
+      return 1 if defined $stem && lc($stem) eq lc($root);
+      my $stem2 = _strip_suffix($root, $word);
+      return 1 if defined $stem2 && lc($stem2) eq lc($name);
+    }
+  }
+  return 0;
 }
 
 # Adjectival "-an"/"-ian" suffix variant check (2026-09-29 user decision):
@@ -285,7 +318,8 @@ sub _try_candidate {
 #   suffix_classes => [ [...], ... ], max_llm_candidates => 5,
 #   hits_for => sub($candidate_name) -> list of hits  # override, mainly for tests
 # ) ->
-#   { status => 'misspelling', target, source, hit, age_suspect,
+#   { status => 'valid', source => 'root_plus_rocktype', matched_sibling }
+#   | { status => 'misspelling', target, source, hit, age_suspect,
 #     rank_stated_in_hit, rank_correction_candidate, citation, all_confirmed }
 #   | { status => 'unresolved' }
 # `citation` is captured provisionally for every winning candidate regardless of
@@ -300,6 +334,9 @@ sub verify_step2 {
 
   for my $sib (@siblings) {
     next unless $sib->{confirmed};
+    if (_is_root_plus_rocktype($a{name}, $sib->{name}, $a{suffix_classes} // [])) {
+      return { status => 'valid', source => 'root_plus_rocktype', matched_sibling => $sib->{name} };
+    }
     my $target = suffix_fastpath_misspelling($a{name}, $sib->{name}, $a{suffix_classes} // []);
     return { status => 'misspelling', target => $target, source => 'suffix_fastpath',
              matched_sibling => $sib->{name} } if defined $target;

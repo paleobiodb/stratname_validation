@@ -467,10 +467,16 @@ before this point had used hand-crafted names that happened to already include a
   sibling not yet reached just doesn't get that shortcut and is still caught correctly by
   `StratGroupReconcile` afterward).
 - `StratOutput` — incremental CSV writer + checkpoint (Section 11 Q21/Q22). Columns:
-  `stratn_no,name,stratc_no,classification,corrected_name,corrected_rank,age_suspect,
-  wrong_country,bibliographic_reference,notes,elapsed_seconds` (the last is
-  `StratPipeline::run_group`'s own per-name wall-clock timing, not part of the plan's schema —
-  added for operational visibility into where the pipeline's time actually goes). `open_writer`
+  `stratn_no,name,rank,country_name,stratc_no,classification,corrected_name,corrected_rank,
+  age_suspect,wrong_country,bibliographic_reference,notes,elapsed_seconds`. `rank`/
+  `country_name` (2026-10-06 user decision, "to make debugging easier") are this row's
+  ORIGINAL given rank code and resolved country name — not a correction/decision, just the
+  input context, placed right after `name` rather than off at the end, so a reviewer can see
+  what was actually given without cross-referencing the input DB; `StratPipeline::process_name`
+  computes `country_name` in its own outer (never-fails) wrapper specifically so even a
+  `pipeline_error` row still carries it. `elapsed_seconds` is `StratPipeline::run_group`'s own
+  per-name wall-clock timing, not part of the plan's schema — added for operational visibility
+  into where the pipeline's time actually goes. `open_writer`
   appends and writes the header only for a genuinely fresh/empty file (verified: a second
   writer opened on a non-empty file does not duplicate the header). Checkpoint is just the
   last-completed `stratc_no` in a one-line file. Also has `pipeline_error_groups($path)`

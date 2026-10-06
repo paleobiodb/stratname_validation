@@ -34,7 +34,13 @@ our @EXPORT_OK = qw(process_name run_group);
 # error -- needs review" status, applied at the row level).
 sub process_name {
   my (%a) = @_;
+  # country_name is computed here too (not just inside _process_name, which
+  # also needs it for its own ctx), so a pipeline_error row -- the die
+  # catch below -- still carries it. StratCountry::country_info is a static
+  # bundled-table lookup, never fails/blocks, safe unconditionally.
+  my $country_info = StratCountry::country_info($a{cc});
   my %base = (stratn_no => $a{stratn_no}, name => $a{name}, rank => $a{rank},
+              country_name => ($country_info ? $country_info->{name} : $a{cc}),
               rank_mode => $a{rank_mode});
 
   my $result = eval { _process_name(%a, base => \%base) };
@@ -137,6 +143,12 @@ sub _after_step1 {
     siblings => $a{siblings} // [], suffix_classes => $a{suffix_classes} // [],
     stratn_no => $a{stratn_no},
   );
+  if ($r2->{status} eq 'valid') {
+    # root_plus_rocktype (Section 2/11 Q13 extension, 2026-10-06): not a
+    # correction, so no hit/citation -- same shape as any other bare Valid.
+    return { %base, raw_status => 'valid', hit => undef, age_suspect => 0,
+             rank_stated_in_hit => undef, rank_correction_candidate => undef };
+  }
   if ($r2->{status} eq 'misspelling') {
     return { %base, raw_status => 'misspelling', target => $r2->{target}, citation => $r2->{citation},
              rank_stated_in_hit => $r2->{rank_stated_in_hit},

@@ -89,6 +89,18 @@ my %base_row = (stratn_no => 1, rank => 'Fm', cc => 'FR', early_age => 90, late_
   is($r->{target}, 'Fixed Bar');
 }
 
+# (e2) root-plus-rocktype: a bare CONFIRMED sibling plus this name being that
+# root with a trailing generic rock-type word -> valid, not misspelling, no
+# search/LLM call at all (2026-10-06 user decision; real example: concept
+# 16685, "Roblin" / "Roblin Beds" / "Roblin Schichten").
+{
+  my $o = StratOllama->new(transport => sub { die "should never be called\n" });
+  my $r = process_name(%base_row, name => 'Foo Bar', ollama => $o,
+    siblings => [{ name => 'Foo', confirmed => 1 }], suffix_classes => [['Bar']],
+    hits_for => sub { () });   # Step 1's own search comes up empty, falls through to Step 2
+  is($r->{raw_status}, 'valid', 'root-plus-rocktype via a confirmed sibling needs no LLM call at all');
+}
+
 # (f) positional-modifier name, already a known exception -> valid, no search/LLM
 {
   my $o = StratOllama->new(transport => sub { die "should never be called\n" });

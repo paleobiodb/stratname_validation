@@ -16,11 +16,17 @@ our @EXPORT_OK = qw(open_writer write_group format_reference load_checkpoint sav
 # identifiers so rows can be matched back; the rest cover the five-way
 # classification's evidence -- correction target and rank are populated only
 # when the documentation rules (Section 2b/Q6/Q16/Q19) actually call for them.
-# elapsed_seconds is StratPipeline::run_group's own per-name timing (wall-clock
-# seconds for that one process_name call) -- not part of the plan's schema,
-# added for operational visibility into where the pipeline's time actually goes.
-my @COLUMNS = qw(stratn_no name stratc_no classification corrected_name corrected_rank
-                  age_suspect wrong_country bibliographic_reference notes elapsed_seconds);
+# `rank`/`country_name` (2026-10-06 user decision, "to make debugging
+# easier") are this row's ORIGINAL given rank code (e.g. "Fm") and resolved
+# country name (e.g. "Czechia") -- not a correction/decision, just the input
+# context, placed right after `name` so a reviewer can see what was actually
+# given without cross-referencing the input DB. elapsed_seconds is
+# StratPipeline::run_group's own per-name timing (wall-clock seconds for that
+# one process_name call) -- not part of the plan's schema, added for
+# operational visibility into where the pipeline's time actually goes.
+my @COLUMNS = qw(stratn_no name rank country_name stratc_no classification corrected_name
+                  corrected_rank age_suspect wrong_country bibliographic_reference notes
+                  elapsed_seconds);
 
 # open_writer($path) -> { fh, csv }, appending. Writes the header only for a
 # genuinely fresh (missing or empty) file, so a resumed run doesn't duplicate it.
@@ -51,7 +57,8 @@ sub write_group {
   my ($writer, $stratc_no, $finalized) = @_;
   for my $r (@$finalized) {
     $writer->{csv}->print($writer->{fh}, [
-      $r->{stratn_no}, $r->{name}, $stratc_no, $r->{final_classification},
+      $r->{stratn_no}, $r->{name}, $r->{rank} // '', $r->{country_name} // '',
+      $stratc_no, $r->{final_classification},
       $r->{final_corrected_name} // '', $r->{final_corrected_rank} // '',
       ($r->{age_suspect} ? 1 : 0),
       ($r->{final_wrong_country} ? join(';', @{ $r->{final_wrong_country} }) : ''),
