@@ -69,12 +69,15 @@ sub are_geological_neighbors {
   return $neighbor{$g1}{$g2} ? 1 : 0;
 }
 
-# cross_border_rescue(\@country_mismatch, \@sibling_ccs) -> the sibling country
-# code a mismatched hit's country corresponds to, or undef. Lenient
-# case-insensitive match against each sibling's resolved name/adjective/
-# alternates (StratCountry::country_terms) -- the same "region/adjective
-# recognition" vocabulary already used for Step 1's own country hard filter.
-sub cross_border_rescue {
+# _cross_border_match(\@mismatch, \@sibling_ccs) -> ($cc, $matched_entry) in
+# list context, or () if nothing matches. Shared implementation behind the
+# public cross_border_rescue (below, unchanged scalar-$cc contract so existing
+# callers/tests are unaffected) and determine_wrong_country's own need for the
+# matched mismatch entry's `hit` (2026-10-06: a bibliographic_reference
+# citation for the resulting Valid row -- the row's own evidence for cross-
+# border rescue IS that hit, so it should be shown whenever possible, same as
+# everywhere else).
+sub _cross_border_match {
   my ($mismatch, $sibling_ccs) = @_;
   for my $cc (@{ $sibling_ccs // [] }) {
     my @terms = StratCountry::country_terms($cc) or next;
@@ -83,11 +86,21 @@ sub cross_border_rescue {
       next unless length $mentioned;
       for my $t (@terms) {
         my $lt = lc $t;
-        return $cc if $lt eq $mentioned || index($mentioned, $lt) >= 0 || index($lt, $mentioned) >= 0;
+        return ($cc, $m) if $lt eq $mentioned || index($mentioned, $lt) >= 0 || index($lt, $mentioned) >= 0;
       }
     }
   }
-  return undef;
+  return ();
+}
+
+# cross_border_rescue(\@country_mismatch, \@sibling_ccs) -> the sibling country
+# code a mismatched hit's country corresponds to, or undef. Lenient
+# case-insensitive match against each sibling's resolved name/adjective/
+# alternates (StratCountry::country_terms) -- the same "region/adjective
+# recognition" vocabulary already used for Step 1's own country hard filter.
+sub cross_border_rescue {
+  my ($cc) = _cross_border_match(@_);
+  return $cc;
 }
 
 my $SAME_UNIT_SCHEMA = {
@@ -155,20 +168,27 @@ sub judge_wrong_country_hit {
 #   lookup key %neighbor understands),
 #   country_mismatch => [...] (from verify_step1), sibling_ccs => [...] (this
 #   concept group's OTHER rows' own given `cc` values), ollama => $ollama)
-# ->   { status => 'cross_border_rescue', matched_country => $cc }
-#    | { status => 'wrong_country', countries => [...], judged => [...] }
+# ->   { status => 'cross_border_rescue', matched_country => $cc, hit => $hit }
+#    | { status => 'wrong_country', countries => [...], judged => [...], hit => $hit }
 #    | { status => 'homonym', judged => [...] }
 #    | { status => 'none' }   -- nothing to decide (no mismatched hits at all)
+# `hit` (2026-10-06, both success cases) is the mismatched hit that actually
+# established the result -- for cross_border_rescue, the one matching a
+# sibling's country; for wrong_country, the FIRST geo-neighbor-confirmed one
+# when more than one mismatch entry confirmed (same "one hit is enough"
+# citation spirit used everywhere else in this pipeline) -- a
+# bibliographic_reference citation for the caller, never used to decide
+# anything.
 sub determine_wrong_country {
   my (%a) = @_;
   my @mismatch = @{ $a{country_mismatch} // [] };
   return { status => 'none' } unless @mismatch;
 
-  if (my $cc = cross_border_rescue(\@mismatch, $a{sibling_ccs} // [])) {
-    return { status => 'cross_border_rescue', matched_country => $cc };
+  if (my ($cc, $m) = _cross_border_match(\@mismatch, $a{sibling_ccs} // [])) {
+    return { status => 'cross_border_rescue', matched_country => $cc, hit => $m->{hit} };
   }
 
-  my (@confirmed, @judged);
+  my (@confirmed, @judged, $first_hit);
   for my $m (@mismatch) {
     my $j = judge_wrong_country_hit($a{ollama}, $m,
       name => $a{name}, rank_full => $a{rank_full}, bottom => $a{bottom}, top => $a{top},
@@ -182,12 +202,13 @@ sub determine_wrong_country {
     my $mentioned_cc = StratCountry::code_for_name($m->{country_mentioned});
     next unless are_geological_neighbors($a{given_cc}, $mentioned_cc);
     push @confirmed, $m->{country_mentioned};
+    $first_hit //= $m->{hit};
   }
   return { status => 'homonym', judged => \@judged } unless @confirmed;
 
   my %seen;
   my @countries = grep { !$seen{ lc $_ }++ } @confirmed;
-  return { status => 'wrong_country', countries => \@countries, judged => \@judged };
+  return { status => 'wrong_country', countries => \@countries, judged => \@judged, hit => $first_hit };
 }
 
 1;

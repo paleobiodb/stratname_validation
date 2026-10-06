@@ -13,7 +13,7 @@ my $url;
 my @x = xdd_snippets(http_with('xdd_snippets.json', \$url), "Grès d'Annot");
 is(scalar @x, 2, 'two xDD articles');
 like($url, qr{^https://xdd\.wisc\.edu/api/snippets\?}, 'xDD endpoint');
-like($url, qr/term=Gr%C3%A8s\+d%27Annot|term=Gr%C3%A8s%20d%27Annot/, 'term UTF-8 percent-encoded');
+like($url, qr/term=Gr%C3%A8s%2Cd%27Annot/, 'term UTF-8 percent-encoded, words comma-separated (2026-10-06)');
 is($x[0]{source}, 'xdd'); is($x[0]{year}, 2011, 'year from coverDate');
 is($x[0]{doi}, '10.1016/j.palaeo.2010.12.011');
 like($x[0]{text}, qr/Grès d'Annot Formation is a sand-rich/, 'snippets joined');
@@ -40,11 +40,15 @@ like($url, qr/query=%22Hell\+Creek\+Formation%22\+United\+States\+Maastrichtian
   's2_search appends extra_terms');
 unlike($url, qr/fossils/i, 'no standing "fossils" term is added (removed 2026-10-06)');
 
+# xdd_snippets joins every word -- from the name AND from extra_terms --
+# with commas, never spaces/plus signs (2026-10-06 user finding: a real xDD
+# server bug where `doi` + a space/plus-separated multi-word `term` hangs
+# the server forever; comma-separating avoids it and works with or without
+# `doi`). Confirmed live outside this test suite with plain `curl`.
 xdd_snippets(http_with('xdd_empty.json', \$url), 'Hell Creek Formation',
   extra_terms => ['United States', 'Maastrichtian']);
-like($url, qr/term=Hell\+Creek\+Formation\+United\+States\+Maastrichtian
-             |term=Hell%20Creek%20Formation%20United%20States%20Maastrichtian/x,
-  'xdd_snippets appends extra_terms');
+like($url, qr/term=Hell%2CCreek%2CFormation%2CUnited%2CStates%2CMaastrichtian/,
+  'xdd_snippets appends extra_terms, every word comma-separated');
 unlike($url, qr/fossils/i, 'no standing "fossils" term is added (removed 2026-10-06)');
 
 # no extra_terms at all -> the bare phrase/term, no trailing space.
@@ -53,8 +57,8 @@ like($url, qr/query=%22Hell\+Creek\+Formation%22(&|$)|query=%22Hell%20Creek%20Fo
   's2_search: no extra_terms -> bare phrase, no trailing space in the query param');
 
 xdd_snippets(http_with('xdd_empty.json', \$url), 'Hell Creek Formation');
-like($url, qr/term=Hell\+Creek\+Formation(&|$)|term=Hell%20Creek%20Formation(&|$)/,
-  'xdd_snippets: no extra_terms -> bare term');
+like($url, qr/term=Hell%2CCreek%2CFormation(&|$)/,
+  'xdd_snippets: no extra_terms -> bare term, still comma-separated internally');
 
 # doi (2026-10-06): xDD-only, restricts results to the given comma-separated
 # DOI list via xDD's own `doi` parameter.

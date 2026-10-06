@@ -68,6 +68,7 @@ is_deeply(determine_wrong_country(%base, country_mismatch => [], ollama => undef
     sibling_ccs => ['DE']);
   is($r->{status}, 'cross_border_rescue');
   is($r->{matched_country}, 'DE');
+  is($r->{hit}, $hit, 'carries the matched mismatch entry\'s own hit (2026-10-06, for a bibliographic_reference citation)');
 }
 
 # genuine wrong country: same_unit confirmed, no sibling to rescue via
@@ -78,6 +79,7 @@ is_deeply(determine_wrong_country(%base, country_mismatch => [], ollama => undef
     sibling_ccs => ['FR']);   # given country's own code, not a rescue match
   is($r->{status}, 'wrong_country');
   is_deeply($r->{countries}, ['Germany']);
+  is($r->{hit}, $hit, 'carries the confirming mismatch entry\'s hit');
 }
 
 # coincidental homonym: judged not the same unit -> discarded

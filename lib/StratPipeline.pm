@@ -155,12 +155,12 @@ sub _after_step1 {
       country_mismatch => $r1->{country_mismatch},
       sibling_ccs => $a{sibling_ccs} // [], ollama => $a{ollama});
 
-    return { %base, raw_status => 'wrong_country', countries => $wc->{countries} }
+    return { %base, raw_status => 'wrong_country', countries => $wc->{countries}, hit => $wc->{hit} }
       if $wc->{status} eq 'wrong_country';
     # A legitimate cross-border concept group (Section 11 Q18): this row gets
     # the same group-based "assume valid" rescue Step 2b uses for thin-
     # literature spelling siblings, not a Wrong Country flag.
-    return { %base, raw_status => 'valid', cross_border_rescue => $wc->{matched_country} }
+    return { %base, raw_status => 'valid', cross_border_rescue => $wc->{matched_country}, hit => $wc->{hit} }
       if $wc->{status} eq 'cross_border_rescue';
     # 'homonym' or 'none': falls through to Step 2 below.
   }

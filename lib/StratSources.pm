@@ -56,10 +56,22 @@ sub s2_search {
 # parameter restricting results to one or more specific papers, comma-
 # separated when more than one -- no equivalent exists for s2_search (Semantic
 # Scholar has no "restrict to these DOIs" search parameter), so this is xDD-only.
+# **`term` words are comma-separated, never space-separated (2026-10-06 user
+# finding):** a real, reproducible xDD server bug -- confirmed live, outside
+# Perl entirely, with plain `curl` -- combining `doi` with a MULTI-WORD `term`
+# whose words are space/`+`-separated (the default application/x-www-form-
+# urlencoded encoding HTTP::Tiny's own www_form_urlencode produces) makes
+# xDD's server accept the connection and then never respond at all, not even
+# an error. Comma-separating the words instead (percent-encoded `%2C` is
+# fine -- confirmed) avoids it entirely and still returns real results, with
+# or without `doi` present. So every word -- from `$term` itself and from
+# every `extra_terms` entry -- is split apart and rejoined with commas here,
+# rather than passing either through with its own internal spaces intact.
 sub xdd_snippets {
   my ($http, $term, %o) = @_;
-  my $extra = join(' ', @{ $o{extra_terms} || [] });
-  my $q = length($extra) ? "$term $extra" : $term;
+  my @words = split ' ', $term;
+  push @words, split ' ', $_ for @{ $o{extra_terms} || [] };
+  my $q = join(',', @words);
   my @qs = ([term => $q], [clean => 'true'], [article_limit => $o{limit} // 10]);
   push @qs, [doi => $o{doi}] if defined $o{doi} && length $o{doi};
   my $url = "$XDD?" . _qs(@qs);

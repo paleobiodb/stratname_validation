@@ -15,19 +15,29 @@ package StratGroupReconcile;
 #   3. raw_status 'pipeline_error' -> passed through untouched, for Phase 7's
 #      manual review pass (Section 7 -- never silently become a real classification).
 #   4. raw_status 'misspelling' (this row's OWN Step 1b-both-forms/Step 2 search
-#      found a *different* spelling) -> Misspelling; documentation is a bare flag
-#      if the group has another name that's finally Valid, else the captured
-#      correction + citation (Section 2b's documentation rule -- Q6).
+#      found a *different* spelling) -> Misspelling; the corrected-name DOCUMENTATION
+#      is a bare flag if the group has another name that's finally Valid, else the
+#      captured correction (Section 2b's documentation rule -- Q6).
 #   5. raw_status 'unresolved' -> Step 2b's main rescue: if ANY name in the group
-#      is finally Valid, this one is a Misspelling of it (bare flag, no citation
-#      needed -- the sibling row itself is the evidence). Otherwise Step 2c: if
-#      this name has a sibling row at a DIFFERENT rank that validated at its own
+#      is finally Valid, this one is a Misspelling of it (bare flag -- the sibling
+#      row itself is the evidence, no corrected-name doc needed). Otherwise Step 2c:
+#      if this name has a sibling row at a DIFFERENT rank that validated at its own
 #      rank, this row is Invalid rank (Section 11 Q16: bare flag, no doc). If
 #      neither rescue applies but a strict-mode near-miss was recorded
 #      (StratStep1's `rank_mismatch` -- country/age fine, just not this exact
 #      rank, and no rank-sibling validated either), that reduces to the
 #      singleton rank-correction case (Section 1/2c): Valid, with the
-#      literature-attested rank and its citation. Otherwise: Not found.
+#      literature-attested rank. Otherwise: Not found.
+#
+# bibliographic_reference (2026-10-06 user decision: populate it "whenever
+# possible" for every classification EXCEPT Not found/pipeline_error, not just
+# the cases that already happened to carry a `hit`/`citation` through) is
+# handled separately from the above bare-flag/doc rules -- those rules are
+# about whether a CORRECTED NAME/RANK gets restated (often redundant once a
+# sibling already shows it), but a literature citation backing the row is
+# useful regardless of whether the name/rank gets restated too. So a bare-
+# flagged Misspelling/Invalid-rank row still gets whatever citation is
+# available (the matched sibling's own confirming hit, when it has one).
 use strict; use warnings;
 use Exporter 'import';
 our @EXPORT_OK = qw(reconcile_group);
@@ -74,10 +84,6 @@ sub _closest_by_name {
 sub reconcile_group {
   my ($raw) = @_;
 
-  my %ranks_by_name;   # normalized name -> { rank_code => 1 if that row is finally Valid }
-  for my $r (@$raw) {
-    $ranks_by_name{ _norm($r->{name}) }{ $r->{rank} } = ($r->{raw_status} eq 'valid') ? 1 : 0;
-  }
   my @valid_siblings = grep { $_->{raw_status} eq 'valid' } @$raw;
   my $group_has_valid = @valid_siblings ? 1 : 0;
 
@@ -86,15 +92,14 @@ sub reconcile_group {
 
     if ($status eq 'valid') {
       $r->{final_classification} = 'Valid';
-      if ($r->{rank_correction_candidate}) {
-        $r->{final_corrected_rank}          = $r->{rank_correction_candidate};
-        $r->{final_bibliographic_reference} = $r->{hit};
-      }
+      $r->{final_corrected_rank} = $r->{rank_correction_candidate} if $r->{rank_correction_candidate};
+      $r->{final_bibliographic_reference} = $r->{hit} if $r->{hit};
       next;
     }
     if ($status eq 'wrong_country') {
       $r->{final_classification} = 'Wrong country';
       $r->{final_wrong_country}  = $r->{countries};
+      $r->{final_bibliographic_reference} = $r->{hit} if $r->{hit};
       next;
     }
     if ($status eq 'pipeline_error') {
@@ -103,10 +108,8 @@ sub reconcile_group {
     }
     if ($status eq 'misspelling') {
       $r->{final_classification} = 'Misspelling';
-      unless ($group_has_valid) {
-        $r->{final_corrected_name}          = $r->{target};
-        $r->{final_bibliographic_reference} = $r->{citation};
-      }
+      $r->{final_corrected_name} = $r->{target} unless $group_has_valid;
+      $r->{final_bibliographic_reference} = $r->{citation} if $r->{citation};
       next;
     }
 
@@ -117,21 +120,23 @@ sub reconcile_group {
     my $norm_name = _norm($r->{name});
     my @diff_name_valid = grep { _norm($_->{name}) ne $norm_name } @valid_siblings;
     if (@diff_name_valid) {
+      my $matched = _closest_by_name($r->{name}, \@diff_name_valid);
       $r->{final_classification}  = 'Misspelling';
-      $r->{final_matched_sibling} = _closest_by_name($r->{name}, \@diff_name_valid)->{name};
+      $r->{final_matched_sibling} = $matched->{name};
+      $r->{final_bibliographic_reference} = $matched->{hit} if $matched->{hit};
       next;
     }
-    my $ranks = $ranks_by_name{$norm_name};
-    my $other_rank_valid = grep { $_ } map { $ranks->{$_} } grep { $_ ne $r->{rank} } keys %$ranks;
-    if ($other_rank_valid) {
+    my @rank_siblings = grep { _norm($_->{name}) eq $norm_name && $_->{rank} ne $r->{rank} } @valid_siblings;
+    if (@rank_siblings) {
       $r->{final_classification} = 'Invalid rank';
+      $r->{final_bibliographic_reference} = $rank_siblings[0]{hit} if $rank_siblings[0]{hit};
       next;
     }
     if ($r->{rank_mismatch} && @{ $r->{rank_mismatch} }) {
       my $rm = $r->{rank_mismatch}[0];
       $r->{final_classification}          = 'Valid';
       $r->{final_corrected_rank}          = $rm->{rank_stated_in_hit};
-      $r->{final_bibliographic_reference} = $rm->{hit};
+      $r->{final_bibliographic_reference} = $rm->{hit} if $rm->{hit};
       next;
     }
     $r->{final_classification} = 'Not found';

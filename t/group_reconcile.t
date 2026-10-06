@@ -18,15 +18,40 @@ sub cls { my ($raw) = @_; my %by; $by{$_->{stratn_no}} = $_->{final_classificati
   is($raw->[0]{final_bibliographic_reference}{title}, 'h1');
 }
 
+# Plain Valid, no rank correction at all -- the citation is now shown
+# regardless (2026-10-06 user decision: bibliographic_reference "whenever
+# possible" for anything but Not found/pipeline_error, not just the narrower
+# set of cases that happened to need one for some other documentation reason).
+{
+  my $raw = reconcile_group([
+    { stratn_no => 1, name => 'Foo Formation', rank => 'Fm', raw_status => 'valid', hit => { title => 'plain hit' } },
+  ]);
+  is($raw->[0]{final_classification}, 'Valid');
+  is($raw->[0]{final_corrected_rank}, undef);
+  is($raw->[0]{final_bibliographic_reference}{title}, 'plain hit');
+}
+
+# Valid with no hit at all (e.g. root-plus-rocktype or a known positional-
+# modifier exception, neither of which ever searched) -- nothing to cite, and
+# that's fine; the field is simply left unset, not an empty/undef placeholder.
+{
+  my $raw = reconcile_group([{ stratn_no => 1, name => 'Foo Bar', rank => 'Fm', raw_status => 'valid' }]);
+  is($raw->[0]{final_classification}, 'Valid');
+  is($raw->[0]{final_bibliographic_reference}, undef);
+}
+
 # Wrong country: always documented, no bare-flag exception (Q19) -- even
-# alongside a Valid sibling in the same group.
+# alongside a Valid sibling in the same group. Also now carries a citation
+# (the mismatched hit that established it) when one is available.
 {
   my $raw = reconcile_group([
     { stratn_no => 1, name => 'Foo Formation', rank => 'Fm', raw_status => 'valid', hit => {} },
-    { stratn_no => 2, name => 'Foo Fm',        rank => 'Fm', raw_status => 'wrong_country', countries => ['Germany'] },
+    { stratn_no => 2, name => 'Foo Fm',        rank => 'Fm', raw_status => 'wrong_country',
+      countries => ['Germany'], hit => { title => 'the German hit' } },
   ]);
   is($raw->[1]{final_classification}, 'Wrong country');
   is_deeply($raw->[1]{final_wrong_country}, ['Germany']);
+  is($raw->[1]{final_bibliographic_reference}{title}, 'the German hit');
 }
 
 # pipeline_error passes through untouched, never a silent real classification
@@ -35,8 +60,11 @@ sub cls { my ($raw) = @_; my %by; $by{$_->{stratn_no}} = $_->{final_classificati
   is($raw->[0]{final_classification}, 'pipeline_error');
 }
 
-# Misspelling (own Step 2 search found a different spelling): bare flag when a
-# sibling is Valid, full doc when the row is effectively a singleton
+# Misspelling (own Step 2 search found a different spelling): corrected_name
+# is a bare flag when a sibling is Valid, full doc when the row is
+# effectively a singleton -- but the citation itself is shown either way
+# (2026-10-06 user decision: bibliographic_reference whenever possible,
+# regardless of whether the corrected name/rank gets restated too).
 {
   my $raw = reconcile_group([
     { stratn_no => 1, name => 'Foo Formation', rank => 'Fm', raw_status => 'valid', hit => {} },
@@ -45,7 +73,7 @@ sub cls { my ($raw) = @_; my %by; $by{$_->{stratn_no}} = $_->{final_classificati
   ]);
   is($raw->[1]{final_classification}, 'Misspelling');
   is($raw->[1]{final_corrected_name}, undef, 'bare flag: sibling covers it');
-  is($raw->[1]{final_bibliographic_reference}, undef);
+  is($raw->[1]{final_bibliographic_reference}{title}, 'from step2', 'citation still shown despite the bare flag');
 
   $raw = reconcile_group([
     { stratn_no => 1, name => 'Solo Formation', rank => 'Fm', raw_status => 'misspelling',
@@ -56,15 +84,19 @@ sub cls { my ($raw) = @_; my %by; $by{$_->{stratn_no}} = $_->{final_classificati
   is($raw->[0]{final_bibliographic_reference}{title}, 'from step2');
 }
 
-# unresolved, rescued by a Valid sibling's SPELLING (Step 2b main rule) -- bare flag
+# unresolved, rescued by a Valid sibling's SPELLING (Step 2b main rule) -- bare
+# flag on the corrected name, but the sibling's OWN citation is still shown
+# (2026-10-06): that sibling's hit is this row's real evidence too.
 {
   my $raw = reconcile_group([
-    { stratn_no => 1, name => 'Upper Visby', rank => 'Fm', raw_status => 'valid', hit => {} },
+    { stratn_no => 1, name => 'Upper Visby', rank => 'Fm', raw_status => 'valid',
+      hit => { title => 'Visby hit' } },
     { stratn_no => 2, name => 'Upper Visby Beds', rank => 'Fm', raw_status => 'unresolved' },
   ]);
   is($raw->[1]{final_classification}, 'Misspelling');
   is($raw->[1]{final_matched_sibling}, 'Upper Visby');
   is($raw->[1]{final_corrected_name}, undef, 'bare flag');
+  is($raw->[1]{final_bibliographic_reference}{title}, 'Visby hit', "cites the matched sibling's own hit");
 }
 
 # unresolved, multiple Valid siblings -> closest by spelling picked (informational)
@@ -78,13 +110,16 @@ sub cls { my ($raw) = @_; my %by; $by{$_->{stratn_no}} = $_->{final_classificati
 }
 
 # unresolved, no valid sibling SPELLING, but a different-rank sibling of the
-# SAME name validated -> Invalid rank, no doc (Step 2c / Q16)
+# SAME name validated -> Invalid rank, no doc (Step 2c / Q16), still cites
+# that sibling's own hit (2026-10-06) -- the evidence this row's rank is
+# wrong IS the other rank's own confirming literature.
 {
   my $raw = reconcile_group([
-    { stratn_no => 1, name => 'Foo Unit', rank => 'Fm',  raw_status => 'valid', hit => {} },
+    { stratn_no => 1, name => 'Foo Unit', rank => 'Fm',  raw_status => 'valid', hit => { title => 'Fm hit' } },
     { stratn_no => 2, name => 'Foo Unit', rank => 'Mbr', raw_status => 'unresolved', rank_mismatch => [] },
   ]);
   is($raw->[1]{final_classification}, 'Invalid rank');
+  is($raw->[1]{final_bibliographic_reference}{title}, 'Fm hit');
   is($raw->[1]{final_corrected_name}, undef);
 }
 

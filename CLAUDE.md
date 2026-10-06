@@ -123,6 +123,41 @@ Modules in `lib/`, each with a test in `t/`, all runnable with no network:
     (Maastrichtian) is now correctly clean, not merely "close enough" by chance.
 - `StratHTTP` — per-service paced (1 s, measured from end of the previous response) JSON GET
   with exponential backoff (retries on 429/5xx/transport errors). Transport/sleep/clock injectable.
+  **Real xDD server bug found, root-caused, and fixed at the source (2026-10-06):** while
+  running a fresh sample against the new DOI preliminary check (`StratStep1::fetch_doi_hits`),
+  the pipeline hung indefinitely -- caught live, reproduced OUTSIDE Perl entirely with plain
+  `curl` (no `--max-time`) against the exact URL: xDD's own server accepts the connection and
+  then never responds AT ALL, not slow, not an error, just silence forever. Root cause (found
+  by the user's own follow-up testing, more precise than my initial read of it): xDD's server
+  hangs specifically when a `doi` parameter is combined with a `term` whose words are
+  SPACE/`+`-separated -- the default `application/x-www-form-urlencoded` encoding
+  `HTTP::Tiny`'s own `www_form_urlencode` produces for a value containing spaces. Comma-
+  separating the words instead (`%2C`-percent-encoded commas confirmed fine, not just literal
+  unencoded ones) avoids it entirely and still returns real results, with or without `doi`.
+  Systematically isolated: `doi` alone, a single-word `term` with `doi`, a multi-word `term`
+  with NO `doi`, and a multi-word `term` joined by COMMAS with `doi` all return instantly;
+  only `doi` + a space/`+`-separated multi-word `term` hangs (reproduced twice on the exact
+  same real query). **Real fix (not a workaround): `StratSources::xdd_snippets` now joins
+  every word -- from the base term AND from every `extra_terms` entry -- with commas, never
+  spaces** (see its own entry below) -- this is what actually prevents the hang, for any xDD
+  query, not just DOI-restricted ones.
+  Independently, this investigation also exposed a real gap worth keeping fixed regardless:
+  a raw `HTTP::Tiny->new(timeout => 10)->get(...)` against the still-hanging (space-separated)
+  URL, with no retry/backoff logic at all, still hadn't returned after 30 real wall-clock
+  seconds -- `HTTP::Tiny`'s own `timeout` option is NOT a reliable backstop against every real
+  hang (this looks like the kind of gap where the underlying socket read genuinely never
+  times out, as opposed to a slow-but-nonzero trickle, which `timeout` would catch). Fixed by
+  adding a second, independent deadline as defense-in-depth (not the primary fix for THIS bug
+  anymore, now that the real cause is understood, but cheap insurance against some OTHER
+  server doing something similarly pathological in the future): `_call_transport` wraps each
+  transport call in a real `alarm()` (`hard_timeout`, default 65s -- a few seconds past
+  HTTP::Tiny's own 60s), converting a timeout into a synthetic `{status=>599}` so it flows
+  through the EXISTING retry/backoff logic exactly like any other transport failure. Verified
+  live end to end against the real (pre-fix) hanging URL: with `hard_timeout => 8`, `get_json`
+  reliably died with "giving up ... HTTP 599" after a bounded, predictable time instead of
+  hanging. Since `fetch_doi_hits` already doesn't die on a failed xDD call (by design -- the
+  DOI check is a shortcut, never the only chance to confirm a name), a failure here still
+  correctly falls through to the ordinary pipeline rather than stalling the whole run.
 - `StratSources` — `s2_search` (phrase-quoted title/abstract search) and `xdd_snippets`
   (full-text), both returning normalized hits `{source,title,text,authors,venue,year,doi,url}`.
   The Semantic Scholar key is read from env `S2_API_KEY`; never hardcode or commit it.
@@ -140,6 +175,13 @@ Modules in `lib/`, each with a test in `t/`, all runnable with no network:
   results to specific papers -- Semantic Scholar has no equivalent, so `s2_search` has no
   such option. Added for the DOI preliminary check (see `StratStep1::fetch_doi_hits` and
   `StratPipeline`'s doi-check below), not used by the ordinary term ladder.
+  **`xdd_snippets` joins every word with commas, never spaces (2026-10-06 user finding):**
+  the base term and every `extra_terms` entry are split apart and rejoined with `,` before
+  being sent -- this is the real fix for the xDD hang described under `StratHTTP` above (a
+  `doi` param combined with a space/`+`-separated multi-word `term` makes xDD's server hang
+  forever; comma-separating avoids it, with or without `doi` present, confirmed live).
+  `s2_search` is unaffected -- this is an xDD-specific quirk, and its own `extra_terms`
+  joining (plain spaces, appended outside the phrase-quoted name) is untouched.
 - `t/fixtures/xdd_*.json` are real captures. `s2_search.json` is hand-written from the
   documented shape (unauthenticated capture got HTTP 429); replace with a real capture.
 - `StratIntervalDB` — the interval-age lookup (Section 11 Q3), backed by MariaDB's
@@ -378,6 +420,13 @@ connections) both up. No remaining environment blockers for Phase 3's LLM/DB orc
   that `GeologicalNeighbors.pm` (vendored as-is from a different project, not modified) expects;
   any code `%neighbor` has no entry for at all (this dataset's `XK`, or the `O1`-`O7` ocean
   pseudo-codes) is treated as "not a neighbor," the safer default.
+  Both success results (`cross_border_rescue` and `wrong_country`) now also carry a `hit`
+  key (2026-10-06, via a shared internal `_cross_border_match` behind the public
+  `cross_border_rescue`, which keeps its own existing scalar-`$cc` contract): the mismatched
+  hit that actually established the result (for `wrong_country` with more than one confirming
+  hit, the first one -- "one hit is enough," same citation spirit as everywhere else in this
+  pipeline) -- purely for `StratOutput`'s `bibliographic_reference` column
+  (`StratGroupReconcile`'s "whenever possible" decision below), never used to decide anything.
 - `GeologicalNeighbors` — vendored from a different project (its own file header has the full
   authorship/methodology notes), not modified except adding the project's byline convention.
   `%neighbor{$a}{$b}` is true iff two real ISO 3166-1 alpha-2 codes share a land border, or a
@@ -495,6 +544,23 @@ before this point had used hand-crafted names that happened to already include a
   a real bug here too: naming the function's own args `$a`/`$b` shadowed Perl's magic
   sort-comparator globals and silently broke its *own* internal `sort { $a <=> $b }`
   (Perl warns about this; renamed to `$s1`/`$s2`).
+  **`bibliographic_reference` populated "whenever possible" (2026-10-06 user decision):**
+  for every classification EXCEPT `Not found`/`pipeline_error` (those two have no evidence to
+  cite at all -- a search that found nothing, or a row that never got far enough to produce
+  one), the citation is now shown whenever the underlying raw result actually carries one,
+  independent of the separate bare-flag-vs-full-doc rules above (which are about whether a
+  CORRECTED NAME/RANK gets restated, often redundant once a sibling already shows it -- a
+  literature citation backing the row is useful either way). This reaches further than the
+  narrow set of cases that happened to carry a `hit`/`citation` before: a plain Valid row with
+  no rank correction now cites its own confirming hit too; a bare-flagged Misspelling/Invalid
+  rank row cites the MATCHED SIBLING's own hit (that sibling's literature confirmation is this
+  row's real evidence, even though the corrected name/rank itself isn't restated); Wrong
+  Country cites whichever mismatched hit actually established it (newly threaded through
+  `StratWrongCountry::determine_wrong_country`'s `hit` key, both for `wrong_country` itself and
+  for `cross_border_rescue`'s resulting Valid row). No citation is fabricated where none
+  exists -- root-plus-rocktype Valid, a known positional-modifier exception, or a group-rescue
+  Misspelling whose own row was never individually searched all still leave the field unset,
+  simply because there's genuinely nothing to show.
 - `StratPipeline` — per-name orchestration (`process_name`) tying the positional-modifier
   check, Step 1(+1b), Wrong Country, and Step 2 together into the raw result
   `StratGroupReconcile` consumes; never dies (wraps itself in `eval`, turning any exception —

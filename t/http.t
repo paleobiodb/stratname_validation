@@ -48,4 +48,29 @@ eval { $c->get_json('u') }; like($@, qr/bad JSON/, 'bad JSON dies');
 # headers passed to transport
 my $seen; $c = StratHTTP->new(%fake, headers => {'x-api-key' => 'k'}, transport => sub { $seen = $_[1]; ok200() });
 $c->get_json('u'); is($seen->{'x-api-key'}, 'k', 'headers forwarded');
+
+# hard_timeout: a transport call that never returns at all is still bounded
+# and treated as a retryable (599) failure -- the real-world motivation
+# (2026-10-06): HTTP::Tiny's own `timeout` option was confirmed live to NOT
+# reliably bound a genuine server-side hang (a real xDD API bug: `doi` +
+# a multi-word `term` makes their server accept the connection and never
+# respond at all), so this is a second, independent deadline via `alarm()`
+# around the transport call itself, not relying on the transport to honor
+# its own timeout correctly.
+{
+  @slept = ();
+  ($c, $calls) = client([{status=>599,reason=>'should never be reached'}], min_interval => 0,
+    max_retries => 0, hard_timeout => 1);
+  # Override the transport AFTER construction so it actually sleeps past the
+  # hard_timeout for real (the fake sleep/clock above don't advance real
+  # wall-clock time, which is what alarm() measures).
+  $c->{transport} = sub { select(undef, undef, undef, 5); return { status => 200, content => '{}' } };
+  my $t0 = time;
+  eval { $c->get_json('u') };
+  my $elapsed = time - $t0;
+  like($@, qr/giving up.*HTTP 599/, 'a hung transport call is still bounded and dies as a retryable failure');
+  ok($elapsed < 4, "didn't actually wait for the hung call to return (took ${elapsed}s)")
+    or diag "elapsed=$elapsed";
+}
+
 done_testing;

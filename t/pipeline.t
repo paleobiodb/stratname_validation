@@ -67,6 +67,7 @@ my %base_row = (stratn_no => 1, rank => 'Fm', cc => 'FR', early_age => 90, late_
     hits_for => sub { ({ source => 's2', title => 'x', venue => 'v', year => 2020 }) });
   is($r->{raw_status}, 'wrong_country');
   is_deeply($r->{countries}, ['Germany']);
+  is($r->{hit}{title}, 'x', 'the confirming mismatched hit is threaded through for a citation (2026-10-06)');
 }
 
 # (d) unconfirmed with a country mismatch that matches a sibling's own given
@@ -78,6 +79,7 @@ my %base_row = (stratn_no => 1, rank => 'Fm', cc => 'FR', early_age => 90, late_
     hits_for => sub { ({ source => 's2', title => 'x', venue => 'v', year => 2020 }) });
   is($r->{raw_status}, 'valid');
   is($r->{cross_border_rescue}, 'DE');
+  is($r->{hit}{title}, 'x', 'the matched mismatch hit is threaded through for a citation (2026-10-06)');
 }
 
 # (e) Step 2 finds a misspelling correction
