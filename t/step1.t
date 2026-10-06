@@ -7,7 +7,7 @@ use StratIntervalDB;
 use StratAgeTool;
 use StratOllama;
 use StratHTTP;
-use StratStep1 qw(judge_hit verify_step1 fetch_hits);
+use StratStep1 qw(judge_hit verify_step1 fetch_hits fetch_doi_hits);
 
 my $db    = StratIntervalDB->new(rows => [
   { interval_name => 'Campanian',     bottom_age => 83.6, top_age => 72.2, scale_no => 1 },
@@ -461,6 +461,50 @@ sub down_http { StratHTTP->new(max_retries => 0, sleep => sub {}, transport => s
     'extra_terms reach the real s2_search call');
   like($xdd_url, qr/United\+States.*Maastrichtian|United%20States.*Maastrichtian/,
     'extra_terms reach the real xdd_snippets call');
+}
+
+# fetch_doi_hits (2026-10-06): xDD-only, carries the doi param through, and
+# applies the same name-presence pre-filter as fetch_hits.
+{
+  my $url;
+  my $xdd = StratHTTP->new(sleep => sub {}, transport => sub { $url = $_[0];
+    { status => 200, content => JSON::PP::encode_json({ success => { data =>
+      [ { title => 'The Foo Formation', highlight => ['about Foo'] } ] } }) } });
+  my @hits = fetch_doi_hits('Foo Formation', $xdd, doi => '10.1000/aaa,10.1000/bbb');
+  is(scalar(@hits), 1, 'doi-restricted hit returned');
+  is($hits[0]{source}, 'xdd');
+  like($url, qr/doi=10\.1000%2Faaa%2C10\.1000%2Fbbb/, 'doi param reached xdd_snippets');
+}
+
+# fetch_doi_hits: no doi given -> empty list, no call made at all.
+{
+  my $called = 0;
+  my $xdd = StratHTTP->new(sleep => sub {}, transport => sub { $called++;
+    { status => 200, content => JSON::PP::encode_json({ success => { data => [] } }) } });
+  my @hits = fetch_doi_hits('Foo Formation', $xdd);
+  is(scalar(@hits), 0);
+  is($called, 0, 'no doi -> no xDD call at all');
+}
+
+# fetch_doi_hits: the name-presence pre-filter still applies -- a hit that
+# never mentions the name is dropped even though it came back under the
+# right DOI (the cited paper might discuss several different units).
+{
+  my $xdd = StratHTTP->new(sleep => sub {}, transport => sub {
+    { status => 200, content => JSON::PP::encode_json({ success => { data =>
+      [ { title => 'Something unrelated', highlight => ['no mention here'] } ] } }) } });
+  my @hits = fetch_doi_hits('Foo Formation', $xdd, doi => '10.1000/aaa');
+  is(scalar(@hits), 0, 'hit with no trace of the name is filtered out');
+}
+
+# fetch_doi_hits: a failed xDD call does not die -- this is a shortcut, not
+# the only chance to confirm the name, so a transient failure must just fall
+# through to the ordinary pipeline rather than becoming pipeline_error.
+{
+  my @hits;
+  eval { @hits = fetch_doi_hits('Foo Formation', down_http(), doi => '10.1000/aaa') };
+  is($@, '', 'fetch_doi_hits does not die on a failed xDD call');
+  is(scalar(@hits), 0);
 }
 
 done_testing;

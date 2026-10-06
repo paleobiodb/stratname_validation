@@ -40,6 +40,21 @@ like($warnings[1], qr/stratn_no=4/);
   my $fake2 = FakeDBH->new;
   StratReader->new(dbh => $fake2);
   unlike($fake2->{sql}, qr/WHERE/, 'no stratc_nos given -> no WHERE clause, full table');
+  like($fake2->{sql}, qr/\bdoi\b/, 'doi column is selected (2026-10-06)');
+}
+
+# doi is passed through as-is, not required/validated the way name/rank/cc are
+{
+  my @rows = (
+    { stratn_no => 1, stratc_no => 1, rank => 'Fm', name => 'Foo Formation', cc => 'US',
+      early_age => 10, late_age => 5, doi => '10.1000/aaa' },
+    { stratn_no => 2, stratc_no => 1, rank => 'Mbr', name => 'Foo Member', cc => 'US',
+      early_age => 10, late_age => 5, doi => undef },
+  );
+  my $r = StratReader->new(rows => \@rows);
+  my @got = $r->rows;
+  is($got[0]{doi}, '10.1000/aaa', 'doi passed through when present');
+  is($got[1]{doi}, undef, 'missing doi does not get the row skipped');
 }
 
 done_testing;

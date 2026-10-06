@@ -6,6 +6,7 @@ use JSON::PP;
 use StratIntervalDB;
 use StratAgeTool;
 use StratOllama;
+use StratHTTP;
 use StratPipeline qw(process_name run_group);
 
 my $db = StratIntervalDB->new(rows => []);
@@ -119,6 +120,42 @@ my %base_row = (stratn_no => 1, rank => 'Fm', cc => 'FR', early_age => 90, late_
     hits_for => sub { $_[0] eq 'Lower Foo Formation' ? ({ source => 's2', title => 'x', venue => 'v', year => 2020 }) : () });
   is($r->{raw_status}, 'valid');
   ok(exists $ex{'lower foo'}, 'newly-confirmed modifier name added to the exceptions set');
+}
+
+# (i) DOI preliminary check (2026-10-06): a non-empty `doi` gets tried, xDD-
+# only, before anything else -- a confirming hit there settles the row
+# WITHOUT ever calling the ordinary `hits_for` search at all.
+{
+  my $o = ollama_with(content_resp(), judgment_resp());
+  my $xdd = StratHTTP->new(sleep => sub {}, transport => sub {
+    { status => 200, content => JSON::PP::encode_json({ success => { data =>
+      [ { title => 'The Doi Unit Formation', highlight => ['about the Doi Unit'] } ] } }) } });
+  my $r = process_name(%base_row, name => 'Doi Unit', ollama => $o, doi => '10.1000/aaa',
+    xdd_http => $xdd, hits_for => sub { die "should never be called -- doi check should short-circuit\n" });
+  is($r->{raw_status}, 'valid', 'a confirming doi-restricted hit settles the row without the ordinary search');
+}
+
+# (j) doi present but the restricted search finds nothing -> falls through to
+# the ordinary pipeline exactly as if doi had never been given.
+{
+  my @searched;
+  my $o = ollama_with(content_resp(), judgment_resp());
+  my $xdd = StratHTTP->new(sleep => sub {}, transport => sub {
+    { status => 200, content => JSON::PP::encode_json({ success => { data => [] } }) } });
+  my $r = process_name(%base_row, name => 'Doi Unit', ollama => $o, doi => '10.1000/aaa',
+    xdd_http => $xdd, hits_for => sub { push @searched, $_[0];
+      ({ source => 's2', title => 'x', venue => 'v', year => 2020 }) });
+  is($r->{raw_status}, 'valid', 'falls through to the ordinary pipeline when the doi check finds nothing');
+  is_deeply(\@searched, ['Doi Unit Formation'], 'ordinary search still ran after an empty doi check');
+}
+
+# (k) no doi at all (empty string, as most real rows have) -> the doi check
+# is skipped entirely -- no xdd_http dependency, straight to the ordinary path.
+{
+  my $o = ollama_with(content_resp(), judgment_resp());
+  my $r = process_name(%base_row, name => 'Foo', ollama => $o, doi => '',
+    hits_for => sub { ({ source => 's2', title => 'x', venue => 'v', year => 2020 }) });
+  is($r->{raw_status}, 'valid', 'empty doi is a no-op, not a crash from a missing xdd_http');
 }
 
 # (h) an exception anywhere in the chain becomes a pipeline_error, not a crash

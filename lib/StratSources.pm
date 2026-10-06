@@ -51,12 +51,18 @@ sub s2_search {
 }
 
 # Full-text snippet search. `text` is the highlighted snippets joined by newlines.
-# `extra_terms` are appended for the same reason as s2_search above.
+# `extra_terms` are appended for the same reason as s2_search above. `doi`
+# (2026-10-06, StratPipeline's doi-check preliminary step) is xDD's own
+# parameter restricting results to one or more specific papers, comma-
+# separated when more than one -- no equivalent exists for s2_search (Semantic
+# Scholar has no "restrict to these DOIs" search parameter), so this is xDD-only.
 sub xdd_snippets {
   my ($http, $term, %o) = @_;
   my $extra = join(' ', @{ $o{extra_terms} || [] });
   my $q = length($extra) ? "$term $extra" : $term;
-  my $url = "$XDD?" . _qs([term => $q], [clean => 'true'], [article_limit => $o{limit} // 10]);
+  my @qs = ([term => $q], [clean => 'true'], [article_limit => $o{limit} // 10]);
+  push @qs, [doi => $o{doi}] if defined $o{doi} && length $o{doi};
+  my $url = "$XDD?" . _qs(@qs);
   my $d = $http->get_json($url);
   my $data = ($d->{success} || {})->{data} || [];
   return map {

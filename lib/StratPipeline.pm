@@ -12,7 +12,7 @@ use StratLang;
 use StratRank;
 use StratCountry;
 use StratSearch qw(hits_for_candidate);
-use StratStep1 qw(verify_step1);
+use StratStep1 qw(verify_step1 fetch_doi_hits);
 use StratStep2 qw(verify_step2);
 use StratPositionalModifier;
 use StratWrongCountry qw(determine_wrong_country);
@@ -20,6 +20,8 @@ use Exporter 'import';
 our @EXPORT_OK = qw(process_name run_group);
 
 # process_name(stratn_no, name, rank, cc, early_age, late_age, rank_mode,
+#   doi => $doi (strat_names_view's own cited-paper DOI(s) for this row, ''/
+#     undef for most rows -- see the DOI preliminary check in _process_name),
 #   siblings => [ {name=>,confirmed=>}, ... ], sibling_ccs => [...],
 #   ollama, tools, db, s2_http, xdd_http, exceptions => \%exceptions (mutated
 #   in place when a positional-modifier name is newly confirmed),
@@ -68,6 +70,34 @@ sub _process_name {
     s2_http => $a{s2_http}, xdd_http => $a{xdd_http},
     stratn_no => $a{stratn_no},   # for fetch_hits' per-query log line only
   );
+
+  # DOI preliminary check (2026-10-06 user decision): strat_names_view's own
+  # `doi` column, when non-empty, names the paper(s) actually cited when this
+  # name was entered into the database. Before anything else -- even the
+  # positional-modifier both-forms check -- try xDD restricted to just those
+  # DOI(s), with the name (rank word included), rank, and given country as
+  # query terms; one valid hit there is a cheaper, more directly relevant
+  # confirmation than the broader searches below and settles the row outright.
+  # Falling through on anything less than a clean 'valid' (a transient xDD
+  # failure, no hits, or hits that don't actually confirm the name) is
+  # deliberate -- this step is a shortcut, not a second source of truth, so a
+  # miss here just means "proceed with the current pipeline" exactly as if it
+  # had never run.
+  my $doi = _normalize_doi_list($a{doi});
+  if (defined $doi) {
+    my $doi_search = StratRank::search_name($name, $rank_full);
+    my @doi_hits = fetch_doi_hits($doi_search, $a{xdd_http}, doi => $doi,
+      extra_terms => [ $ctx{country_name} ], stratn_no => $a{stratn_no},
+      given_name => $name, filter_name => $doi_search);
+    if (@doi_hits) {
+      my $rdoi = verify_step1(%ctx, name => $doi_search, hits => \@doi_hits);
+      if ($rdoi->{status} eq 'valid') {
+        return { %base, raw_status => 'valid', hit => $rdoi->{hit}, age_suspect => $rdoi->{age_suspect},
+                 rank_stated_in_hit => $rdoi->{rank_stated_in_hit},
+                 rank_correction_candidate => $rdoi->{rank_correction_candidate} };
+      }
+    }
+  }
 
   if (StratLang::find_positional_modifier($name)) {
     my $mr = StratPositionalModifier::check_both_forms(%ctx, name => $name,
@@ -161,6 +191,20 @@ sub _after_step1 {
 
 sub _norm { my ($s) = @_; $s = lc($s // ''); $s =~ s/\s+/ /g; $s =~ s/^\s+|\s+$//g; return $s }
 
+# _normalize_doi_list($raw) -> comma-separated DOI string for xDD's own `doi`
+# parameter, or undef if $raw is empty/undef. strat_names_view's `doi` column
+# holds one or more DOIs for the paper(s) cited when the name was entered;
+# the exact separator when there's more than one wasn't confirmed, so this
+# splits on any run of comma/semicolon/colon/whitespace rather than assuming
+# one specific character -- safe either way, since a real DOI string itself
+# never contains any of those.
+sub _normalize_doi_list {
+  my ($raw) = @_;
+  return undef unless defined $raw && length $raw;
+  my @dois = grep { length } split /[,;:\s]+/, $raw;
+  return @dois ? join(',', @dois) : undef;
+}
+
 # run_group(\@rows, %shared) -> \@raw_results, ready for
 # StratGroupReconcile::reconcile_group. \@rows is one concept group's rows
 # (stratn_no, rank, name, cc, early_age, late_age); %shared carries everything
@@ -195,7 +239,7 @@ sub run_group {
     my $r = $process->(
       stratn_no => $row->{stratn_no}, name => $row->{name}, rank => $row->{rank},
       cc => $row->{cc}, early_age => $row->{early_age}, late_age => $row->{late_age},
-      rank_mode => $rank_mode, siblings => \@siblings, sibling_ccs => \@sibling_ccs,
+      doi => $row->{doi}, rank_mode => $rank_mode, siblings => \@siblings, sibling_ccs => \@sibling_ccs,
       %shared,
     );
     $r->{elapsed_seconds} = sprintf('%.1f', Time::HiRes::time() - $t0);

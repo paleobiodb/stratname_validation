@@ -25,6 +25,14 @@ Phase 2 (per-name language check) is implemented; Phase 3 is partly built (offli
   values `Fm`/`Gp`/`Mbr` actually occur in the live data (no `SGp`/`SubGp`/`Bed` yet).
   Exactly one row (`stratn_no` 13591) has a null `name` — the reader needs to handle/skip
   that. Every row has both ages populated (no null `early_age`/`late_age`).
+- **`doi` column added to `strat_names_view` (2026-10-06, user-reported)**: holds the
+  DOI(s) of the paper(s) cited when the name was originally entered into the database —
+  empty for most rows, one or more otherwise (the exact separator when there's more than
+  one wasn't confirmed; `StratPipeline::_normalize_doi_list` splits on any run of comma/
+  semicolon/colon/whitespace rather than assuming one specific character). Semantic Scholar
+  has no "restrict to these DOIs" parameter, but xDD's `/api/snippets` does (`doi=`,
+  comma-separated for more than one) — see the DOI preliminary check under `StratStep1`/
+  `StratPipeline` below.
 - **`cc` is NOT plain ISO-3166 — it's `pbdb.country_map`'s own 256-code system**, and that
   table (live in the same MariaDB, `cc`/`continent`/`name` columns) is the authoritative
   source for what `cc` values actually appear. Two deviations that matter: it uses `UK`
@@ -127,7 +135,11 @@ Modules in `lib/`, each with a test in `t/`, all runnable with no network:
   `extra_terms` for a given search. (2026-09-28: also added a standing "fossils" term to every
   query on top of `extra_terms`, on the theory that it should appear in almost every genuinely
   relevant paper's abstract; removed again 2026-10-06, user decision -- "does not appear to be
-  a good idea.")
+  a good idea.") `xdd_snippets` also now takes an optional `doi` (2026-10-06): a comma-
+  separated DOI list, passed straight through as xDD's own `doi=` parameter to restrict
+  results to specific papers -- Semantic Scholar has no equivalent, so `s2_search` has no
+  such option. Added for the DOI preliminary check (see `StratStep1::fetch_doi_hits` and
+  `StratPipeline`'s doi-check below), not used by the ordinary term ladder.
 - `t/fixtures/xdd_*.json` are real captures. `s2_search.json` is hand-written from the
   documented shape (unauthenticated capture got HTTP 429); replace with a real capture.
 - `StratIntervalDB` — the interval-age lookup (Section 11 Q3), backed by MariaDB's
@@ -197,7 +209,13 @@ Modules in `lib/`, each with a test in `t/`, all runnable with no network:
   the conversation going into a follow-up `format`-constrained call).
 - `StratStep1` — Step 1's search-and-judge (Section 2/8), the first piece to actually use the
   LLM for literature judgment rather than a factual Q&A. `fetch_hits` combines `s2_search` +
-  `xdd_snippets` (S2 first).
+  `xdd_snippets` (S2 first). `fetch_doi_hits` (2026-10-06) is the sibling used by the DOI
+  preliminary check (see `StratPipeline` below): xDD only, restricted to a given comma-
+  separated DOI list via xDD's own `doi` parameter, same name-presence pre-filter as
+  `fetch_hits`, but deliberately does NOT die on a failed xDD call the way `fetch_hits` does
+  -- this check is a pure shortcut, never the only chance to confirm a name, so a transient
+  failure here should just fall through to the ordinary pipeline instead of becoming a
+  pipeline_error.
   **Algorithmic name-presence pre-filter (2026-09-29 user decision):** before any hit reaches
   `judge_hit`, `fetch_hits` drops any hit whose title+text shows no real trace of the name
   being searched (`_hit_mentions_name`) -- built to address the query-enrichment cost
@@ -490,6 +508,22 @@ before this point had used hand-crafted names that happened to already include a
   which siblings have already confirmed Valid so far (for Step 2's suffix fast-path only; a
   sibling not yet reached just doesn't get that shortcut and is still caught correctly by
   `StratGroupReconcile` afterward).
+  **DOI preliminary check (2026-10-06 user decision):** at the very top of `_process_name`,
+  before even the positional-modifier both-forms check, any row whose `doi` (threaded through
+  from `StratReader`/`run_group`) is non-empty gets one xDD-only search
+  (`StratStep1::fetch_doi_hits`) restricted to that row's own cited DOI(s), with the name
+  (rank word included, via `StratRank::search_name`), rank, and given country as query terms
+  -- the theory being that the paper(s) actually cited when the name was entered are a cheap,
+  highly relevant place to look before the broader, unrestricted literature search below.
+  `_normalize_doi_list` turns whatever's in the raw `doi` string into the comma-separated form
+  xDD's own `doi` parameter wants. Reuses `StratStep1::verify_step1` on whatever hits come
+  back, exactly like the ordinary Step 1 path; only a clean `status => 'valid'` short-circuits
+  the rest of the pipeline (returning `raw_status => 'valid'` immediately) -- anything else
+  (no hits, a filtered-out hit, an xDD failure, or a hit that doesn't actually confirm the
+  name) falls through and the row proceeds through the positional-modifier/Step 1/Step 2 chain
+  exactly as if this check had never run. Deliberately not wired into `country_mismatch`/Wrong
+  Country or any other carry-over -- a miss here is treated as a complete no-op, per the user's
+  own framing ("otherwise, proceed with the current pipeline").
 - `StratOutput` — incremental CSV writer + checkpoint (Section 11 Q21/Q22). Columns:
   `stratn_no,name,rank,country_name,stratc_no,classification,corrected_name,corrected_rank,
   age_suspect,wrong_country,bibliographic_reference,notes,elapsed_seconds`. `rank`/

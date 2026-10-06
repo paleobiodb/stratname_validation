@@ -18,7 +18,7 @@ use StratRank ();
 use Unicode::Normalize qw(NFD);
 use Text::Levenshtein::Damerau qw(edistance);
 use Exporter 'import';
-our @EXPORT_OK = qw(fetch_hits judge_hit verify_step1);
+our @EXPORT_OK = qw(fetch_hits fetch_doi_hits judge_hit verify_step1);
 
 # The structured-judgment schema (Section 7: JSON-mode/schema-constrained
 # generation as the default line of defense against malformed output).
@@ -208,6 +208,41 @@ sub fetch_hits {
     . "zero-hit result\n"
     unless @hits || ($s2_ok && $xdd_ok);
   return @hits;
+}
+
+# fetch_doi_hits($name, $xdd_http, doi => $doi_csv, extra_terms => [...],
+#   stratn_no => $stratn_no, given_name => $given_name, filter_name =>
+#   $filter_name, xdd_limit => 5) -> list of hits, xDD ONLY, restricted via
+# xDD's own `doi` parameter to the comma-separated DOI list this row's
+# strat_names_view entry actually cites (2026-10-06 user decision: a
+# preliminary check, tried before the rest of the pipeline, for any row with
+# a non-empty `doi` -- if the very paper(s) cited when the name was entered
+# already confirm it, the whole rest of Step 1/1b/2's broader literature
+# search is unnecessary for this row). Semantic Scholar has no equivalent
+# parameter, so this never touches s2_search. Still runs the same
+# name-presence pre-filter (_hit_mentions_name) as fetch_hits -- a cited paper
+# can easily discuss many different units, so a hit restricted to the right
+# DOI(s) isn't automatically a hit ABOUT this particular name.
+# Deliberately does NOT die on a failed xDD call the way fetch_hits does: this
+# step is a pure optimization (skip straight to Valid when the cited source
+# itself confirms the name), never the only chance to confirm it, so a
+# transient failure here should just fall through to the ordinary pipeline
+# rather than becoming a pipeline_error for what both sources' subsequent,
+# unrestricted search might still resolve just fine.
+sub fetch_doi_hits {
+  my ($name, $xdd_http, %o) = @_;
+  my $stratn_no   = $o{stratn_no} // '';
+  my $given_name  = $o{given_name} // $name;
+  my $filter_name = $o{filter_name} // $name;
+  my @extra_terms = @{ $o{extra_terms} || [] };
+  my $doi = $o{doi} // '';
+  return () unless length $doi;
+  print STDERR "DOIQUERY stratn_no=$stratn_no name=\"$given_name\" doi=\"$doi\" "
+    . "terms=\"" . join(' ', $name, @extra_terms) . "\"\n";
+  my @hits = eval { StratSources::xdd_snippets($xdd_http, $name, limit => $o{xdd_limit} // 5,
+    extra_terms => \@extra_terms, doi => $doi) };
+  if ($@) { warn "xdd_snippets(doi='$doi') for '$name' failed: $@"; return () }
+  return grep { _hit_mentions_name($_, $filter_name) } @hits;
 }
 
 sub _system_prompt {

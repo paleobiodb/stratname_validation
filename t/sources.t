@@ -56,4 +56,13 @@ xdd_snippets(http_with('xdd_empty.json', \$url), 'Hell Creek Formation');
 like($url, qr/term=Hell\+Creek\+Formation(&|$)|term=Hell%20Creek%20Formation(&|$)/,
   'xdd_snippets: no extra_terms -> bare term');
 
+# doi (2026-10-06): xDD-only, restricts results to the given comma-separated
+# DOI list via xDD's own `doi` parameter.
+xdd_snippets(http_with('xdd_empty.json', \$url), 'Hell Creek Formation',
+  doi => '10.1000/aaa,10.1000/bbb');
+like($url, qr/doi=10\.1000%2Faaa%2C10\.1000%2Fbbb/, 'doi param passed through, comma-separated');
+
+xdd_snippets(http_with('xdd_empty.json', \$url), 'Hell Creek Formation');
+unlike($url, qr/doi=/, 'no doi given -> no doi param at all');
+
 done_testing;

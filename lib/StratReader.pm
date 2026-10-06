@@ -37,8 +37,14 @@ sub sample_stratc_nos {
   return [ map { $_->[0] } @$rows ];
 }
 
-# new(rows => [ {stratn_no,stratc_no,rank,name,cc,early_age,late_age}, ... ])  -- tests
+# new(rows => [ {stratn_no,stratc_no,rank,name,cc,early_age,late_age,doi}, ... ])  -- tests
 # new(dbh => $dbh)  -- inject a live handle
+# `doi` (2026-10-06) is strat_names_view's own record of the paper(s) cited when
+# this name was entered into the database -- '' or undef for most rows, one or
+# more DOIs (separator unconfirmed; StratPipeline's doi-check normalizes
+# whatever it finds) otherwise. Passed through as-is, not validated/required --
+# it's used only as an optional preliminary-search hint (StratPipeline), never
+# a reason to skip a row the way a missing name/rank/cc is.
 # new(stratc_nos => [...])  -- restrict to just these concept groups (e.g. from
 #   sample_stratc_nos), for a bounded evaluation run instead of the full table
 # new()             -- connect via STRAT_DB_{HOST,PORT,NAME,USER,PASSWORD}, same
@@ -48,7 +54,7 @@ sub new {
   my $rows = $o{rows};
   unless ($rows) {
     my $dbh = _connect(%o);
-    my $sql = 'SELECT stratn_no, stratc_no, rank, name, cc, early_age, late_age FROM strat_names_view';
+    my $sql = 'SELECT stratn_no, stratc_no, rank, name, cc, early_age, late_age, doi FROM strat_names_view';
     my @bind;
     if ($o{stratc_nos} && @{ $o{stratc_nos} }) {
       $sql .= ' WHERE stratc_no IN (' . join(',', ('?') x @{ $o{stratc_nos} }) . ')';
