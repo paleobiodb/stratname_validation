@@ -14,7 +14,17 @@ package StratWrongCountry;
 #      spelling siblings. Deterministic, no LLM, checked first.
 #   2. Genuine Wrong Country: the evidence leans toward "same real unit, wrong
 #      country in the input" -- a distinctive name with rank/age consistent
-#      with the given values, judged per mismatched hit.
+#      with the given values, judged per mismatched hit, AND (2026-10-06 user
+#      decision) the given country and the hit's mentioned country must
+#      actually be GEOLOGICAL NEIGHBORS (land border, or maritime border +
+#      same tectonic plate -- GeologicalNeighbors.pm's %neighbor, vendored
+#      from a different project). A real stratigraphic unit can plausibly be
+#      mis-attributed to a neighboring country by a data-entry error; it
+#      can't plausibly straddle, say, Chile and Mongolia. An LLM judgment of
+#      "same unit" that fails this geological check does NOT become Wrong
+#      Country -- it's simply not counted as confirming evidence, so the
+#      row falls through exactly like a genuine homonym rejection (toward Not
+#      Found, same as outcome 3 below).
 #   3. Coincidental homonym: discarded, contributes nothing (falls through
 #      toward Not Found).
 #
@@ -30,8 +40,34 @@ package StratWrongCountry;
 use strict; use warnings;
 use JSON::PP;
 use StratCountry;
+use GeologicalNeighbors qw(%neighbor);
 use Exporter 'import';
-our @EXPORT_OK = qw(cross_border_rescue judge_wrong_country_hit determine_wrong_country);
+our @EXPORT_OK = qw(cross_border_rescue judge_wrong_country_hit determine_wrong_country
+                     are_geological_neighbors);
+
+# _geo_code($cc) -> $cc translated from this dataset's own `cc` convention
+# (StratCountry: pbdb.country_map, which uses "UK" not "GB" for the United
+# Kingdom) to the genuine ISO 3166-1 alpha-2 code GeologicalNeighbors.pm's
+# %neighbor is keyed by. Identity for every other code; GeologicalNeighbors
+# itself is left untouched (vendored from a different project) rather than
+# taught this dataset's one quirk.
+my %GEO_CODE = (UK => 'GB');
+sub _geo_code { my ($cc) = @_; return defined $cc ? ($GEO_CODE{uc $cc} // uc $cc) : undef }
+
+# are_geological_neighbors($cc1, $cc2) -> true if the two given `cc` values
+# (this dataset's own convention) are geological neighbors per
+# GeologicalNeighbors' %neighbor (land border, or maritime border + same
+# tectonic plate). False for any code %neighbor has no entry for at all --
+# e.g. this dataset's XK (Kosovo, no ISO code -- GeologicalNeighbors omits
+# disputed entities with none) or O1-O7 (ocean-basin pseudo-codes, not real
+# countries) -- "no known adjacency data" is treated as "not a neighbor",
+# the safer default per the 2026-10-06 user decision below.
+sub are_geological_neighbors {
+  my ($cc1, $cc2) = @_;
+  return 0 unless defined $cc1 && defined $cc2;
+  my ($g1, $g2) = (_geo_code($cc1), _geo_code($cc2));
+  return $neighbor{$g1}{$g2} ? 1 : 0;
+}
 
 # cross_border_rescue(\@country_mismatch, \@sibling_ccs) -> the sibling country
 # code a mismatched hit's country corresponds to, or undef. Lenient
@@ -114,6 +150,9 @@ sub judge_wrong_country_hit {
 }
 
 # determine_wrong_country(name, rank_full, bottom, top, given_country_name,
+#   given_cc (this row's own given `cc`, for the geological-neighbor check
+#   below -- `given_country_name` alone, a resolved display name, isn't a
+#   lookup key %neighbor understands),
 #   country_mismatch => [...] (from verify_step1), sibling_ccs => [...] (this
 #   concept group's OTHER rows' own given `cc` values), ollama => $ollama)
 # ->   { status => 'cross_border_rescue', matched_country => $cc }
@@ -135,7 +174,14 @@ sub determine_wrong_country {
       name => $a{name}, rank_full => $a{rank_full}, bottom => $a{bottom}, top => $a{top},
       given_country_name => $a{given_country_name});
     push @judged, { mismatch => $m, judgment => $j };
-    push @confirmed, $m->{country_mentioned} if !$j->{pipeline_error} && $j->{same_unit};
+    next if $j->{pipeline_error} || !$j->{same_unit};
+    # Geological-neighbor gate (2026-10-06 user decision): "same unit, wrong
+    # country" is only plausible between actual geological neighbors -- an
+    # LLM same_unit=>true that fails this is NOT counted as confirming
+    # evidence (falls through toward Not Found, same as a homonym).
+    my $mentioned_cc = StratCountry::code_for_name($m->{country_mentioned});
+    next unless are_geological_neighbors($a{given_cc}, $mentioned_cc);
+    push @confirmed, $m->{country_mentioned};
   }
   return { status => 'homonym', judged => \@judged } unless @confirmed;
 

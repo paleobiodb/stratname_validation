@@ -13,7 +13,7 @@ package StratCountry;
 # own phrasing wherever it wasn't already covered by an existing alternate.
 use strict; use warnings; use utf8;
 use Exporter 'import';
-our @EXPORT_OK = qw(country_info country_terms all_codes);
+our @EXPORT_OK = qw(country_info country_terms all_codes code_for_name);
 
 my %C;
 while (my $line = <DATA>) {
@@ -34,6 +34,27 @@ sub country_info { my ($cc) = @_; return undef unless defined $cc; return $C{uc 
 sub country_terms {
   my $i = country_info($_[0]) or return ();
   return ($i->{name}, (defined $i->{adjective} ? $i->{adjective} : ()), @{ $i->{alt} });
+}
+
+# code_for_name($text) -> the FIRST code whose name/adjective/alternates
+# lenient-match $text (case-insensitive, exact or substring either
+# direction -- same matching style already used by
+# StratWrongCountry::cross_border_rescue, just against the whole table
+# instead of a handful of siblings), or undef. For turning a free-text
+# country name an LLM wrote (e.g. judge_wrong_country_hit's
+# `country_mentioned`) back into a code, e.g. for a geological-neighbor
+# lookup (2026-10-06).
+sub code_for_name {
+  my ($text) = @_;
+  return undef unless defined $text && length $text;
+  my $lc = lc $text;
+  for my $cc (all_codes()) {
+    for my $t (country_terms($cc)) {
+      my $lt = lc $t;
+      return $cc if $lt eq $lc || index($lc, $lt) >= 0 || index($lt, $lc) >= 0;
+    }
+  }
+  return undef;
 }
 
 1;

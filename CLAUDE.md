@@ -88,7 +88,11 @@ Modules in `lib/`, each with a test in `t/`, all runnable with no network:
   literature-common form over `country_map`'s own PBDB-internal phrasing (e.g. `CI`'s
   existing "Ivory Coast" alternate stayed the primary hint, `country_map`'s "Côte D'Ivoire"
   wasn't needed as a separate addition). Stayed a static bundled table rather than going
-  DB-backed like `StratIntervalDB`, per explicit user decision.
+  DB-backed like `StratIntervalDB`, per explicit user decision. `code_for_name($text)`
+  (2026-10-06) is the reverse lookup -- free text (e.g. an LLM's `country_mentioned`) back to a
+  code, via the same lenient substring matching `StratWrongCountry::cross_border_rescue`
+  already used against a handful of siblings, now against the whole table; built for the
+  geological-neighbor Wrong Country gate (see `StratWrongCountry` below).
 - `StratAge` — `age_tier($given_bottom, $given_top, $hit_bottom, $hit_top, period_of => sub)`.
   Defaults chosen where the plan was silent:
   - Era boundaries are provisional constants (66 / 251.9 / 538.8 Ma; a boundary age belongs to
@@ -340,6 +344,29 @@ connections) both up. No remaining environment blockers for Phase 3's LLM/DB orc
   unit." `determine_wrong_country` aggregates across every mismatched hit, capturing all
   confirmed countries (Section 11 Q19: always documented when determinable, no bare-flag
   exception).
+  **Geological-neighbor gate (2026-10-06 user decision):** an LLM `same_unit=>true` judgment
+  is no longer sufficient on its own -- the given country and the hit's mentioned country must
+  also actually be geological neighbors (`are_geological_neighbors`, backed by
+  `GeologicalNeighbors.pm`'s `%neighbor`: a land border, or a maritime border plus the same
+  tectonic plate). A real unit can plausibly be mis-attributed to a NEIGHBORING country by a
+  data-entry error; it can't plausibly straddle, say, France and Japan. A judgment that fails
+  this check is simply not counted as confirming evidence -- it falls through exactly like a
+  genuine homonym rejection, toward Not Found, never becoming its own status. `country_mentioned`
+  (free text from the LLM, e.g. "Germany") is converted to a code via the new
+  `StratCountry::code_for_name` (same lenient substring matching `cross_border_rescue` already
+  used, just against the whole table); the given row's own `cc` is threaded through as
+  `determine_wrong_country`'s new `given_cc` param (`given_country_name` alone is a display
+  string, not a lookup key). `_geo_code` translates this dataset's `UK` to the genuine ISO `GB`
+  that `GeologicalNeighbors.pm` (vendored as-is from a different project, not modified) expects;
+  any code `%neighbor` has no entry for at all (this dataset's `XK`, or the `O1`-`O7` ocean
+  pseudo-codes) is treated as "not a neighbor," the safer default.
+- `GeologicalNeighbors` — vendored from a different project (its own file header has the full
+  authorship/methodology notes), not modified except adding the project's byline convention.
+  `%neighbor{$a}{$b}` is true iff two real ISO 3166-1 alpha-2 codes share a land border, or a
+  maritime border AND sit on the same major tectonic plate -- a genuinely geological notion of
+  "neighbor," not a political one (e.g. France/UK linked via the Channel + same plate; Iran/
+  Saudi Arabia NOT, despite the Persian Gulf, since they're on opposite sides of an active plate
+  boundary). Used by `StratWrongCountry`'s geological-neighbor gate above.
 - `compare_models.pl` — standalone (no Claude Code session, no `S2_API_KEY`) model-quality
   comparison harness a project user can run on their own: `perl -Ilib compare_models.pl
   [models...]`. Hand-crafted `judge_hit` cases with pass/fail checks: a coincidental-homonym

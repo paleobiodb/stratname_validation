@@ -121,7 +121,8 @@ sub _after_step1 {
   if ($r1->{country_mismatch} && @{ $r1->{country_mismatch} }) {
     my $wc = determine_wrong_country(
       name => $a{name}, rank_full => $ctx{rank_full}, bottom => $ctx{bottom}, top => $ctx{top},
-      given_country_name => $ctx{country_name}, country_mismatch => $r1->{country_mismatch},
+      given_country_name => $ctx{country_name}, given_cc => $a{cc},
+      country_mismatch => $r1->{country_mismatch},
       sibling_ccs => $a{sibling_ccs} // [], ollama => $a{ollama});
 
     return { %base, raw_status => 'wrong_country', countries => $wc->{countries} }

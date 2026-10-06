@@ -4,7 +4,8 @@ use Test::More;
 use FindBin; use lib "$FindBin::Bin/../lib";
 use JSON::PP;
 use StratOllama;
-use StratWrongCountry qw(cross_border_rescue judge_wrong_country_hit determine_wrong_country);
+use StratWrongCountry qw(cross_border_rescue judge_wrong_country_hit determine_wrong_country
+                          are_geological_neighbors);
 
 sub ollama_with {
   my (@resps) = @_;
@@ -53,7 +54,7 @@ my $hit = { title => 'The Foo Formation of Bavaria', venue => 'v', year => 2020 
 # --- determine_wrong_country --------------------------------------------------
 
 my %base = (name => 'Foo Formation', rank_full => 'Formation', bottom => 90, top => 80,
-            given_country_name => 'France');
+            given_country_name => 'France', given_cc => 'FR');
 
 # no mismatched hits at all
 is_deeply(determine_wrong_country(%base, country_mismatch => [], ollama => undef),
@@ -103,18 +104,56 @@ is_deeply(determine_wrong_country(%base, country_mismatch => [], ollama => undef
   is_deeply($r->{countries}, ['Germany'], 'deduped, and the homonym-judged one excluded');
 }
 
-# a pipeline_error on one hit doesn't block a genuine confirmation from another
+# a pipeline_error on one hit doesn't block a genuine confirmation from
+# another (Austria is NOT a geological neighbor of given France, so it's
+# the one that errors here -- Germany, a real neighbor, is the one that
+# confirms)
 {
   my $o = ollama_with(content_resp('nope'), content_resp('still nope'), content_resp('nope again'), same_unit_resp());
   my $r = determine_wrong_country(%base, ollama => $o,
     country_mismatch => [
-      { country_mentioned => 'Germany', hit => $hit, age_tier => 1 },
       { country_mentioned => 'Austria', hit => $hit, age_tier => 1 },
+      { country_mentioned => 'Germany', hit => $hit, age_tier => 1 },
     ],
     sibling_ccs => []);
   is($r->{status}, 'wrong_country');
-  is_deeply($r->{countries}, ['Austria']);
+  is_deeply($r->{countries}, ['Germany']);
   ok($r->{judged}[0]{judgment}{pipeline_error}, 'the errored hit is still logged');
+}
+
+# --- geological-neighbor gate (2026-10-06 user decision) ---------------------
+
+{
+  ok(are_geological_neighbors('FR', 'DE'), 'France/Germany: real land border');
+  ok(!are_geological_neighbors('FR', 'JP'), 'France/Japan: nowhere near each other');
+  ok(are_geological_neighbors('UK', 'FR'), 'UK (pbdb code) is translated to GB for the lookup');
+  ok(!are_geological_neighbors('FR', undef), 'undef country -> not a neighbor, not a crash');
+  ok(!are_geological_neighbors('XK', 'RS'), 'no %neighbor entry at all (XK has no ISO code) -> not a neighbor');
+}
+
+# even an LLM-confirmed "same unit" does NOT become Wrong Country if the two
+# countries aren't geological neighbors -- it's simply not counted as
+# evidence, so this falls through to 'homonym' (toward Not Found) instead.
+{
+  my $o = ollama_with(same_unit_resp());   # same_unit => true
+  my $r = determine_wrong_country(%base, ollama => $o,
+    country_mismatch => [{ country_mentioned => 'Japan', hit => $hit, age_tier => 1 }],
+    sibling_ccs => []);
+  is($r->{status}, 'homonym', 'same_unit=true but not geological neighbors -> not Wrong Country');
+}
+
+# mixed: one neighbor (confirms), one non-neighbor (rejected despite
+# same_unit=true) -> only the real neighbor's country is reported
+{
+  my $o = ollama_with(same_unit_resp(), same_unit_resp());
+  my $r = determine_wrong_country(%base, ollama => $o,
+    country_mismatch => [
+      { country_mentioned => 'Germany', hit => $hit, age_tier => 1 },   # FR-DE: real neighbor
+      { country_mentioned => 'Japan',   hit => $hit, age_tier => 1 },   # FR-JP: not a neighbor
+    ],
+    sibling_ccs => []);
+  is($r->{status}, 'wrong_country');
+  is_deeply($r->{countries}, ['Germany'], 'only the geologically-plausible country counts');
 }
 
 done_testing;

@@ -2,7 +2,7 @@
 use strict; use warnings; use utf8;
 use Test::More;
 use FindBin; use lib "$FindBin::Bin/../lib";
-use StratCountry qw(country_info country_terms all_codes);
+use StratCountry qw(country_info country_terms all_codes code_for_name);
 binmode Test::More->builder->$_, ':utf8' for qw(output failure_output todo_output);
 
 my @codes = all_codes();
@@ -34,4 +34,13 @@ ok((grep { $_ eq 'GB' } country_terms('UK')), 'UK terms include GB itself');
 is(country_info('O2')->{name}, 'North Atlantic', 'ocean-basin pseudo-code resolves to something, not undef');
 ok((grep { $_ eq 'Ivory Coast' } country_terms('CI')), 'literature-common name present (Cote d\'Ivoire -> Ivory Coast)');
 ok((grep { $_ eq 'Congo-Kinshasa' } country_terms('CD')), 'country_map phrasing added as an alias, not a replacement');
+
+# code_for_name (2026-10-06, for the geological-neighbor Wrong Country gate)
+is(code_for_name('Germany'), 'DE', 'exact name -> code');
+is(code_for_name('germany'), 'DE', 'case-insensitive');
+is(code_for_name('German'), 'DE', 'adjective -> code');
+is(code_for_name('Bavaria, Germany'), 'DE', 'lenient substring match, same style as cross_border_rescue');
+is(code_for_name('Nonexistentia'), undef, 'no match -> undef');
+is(code_for_name(undef), undef, 'undef -> undef');
+is(code_for_name(''), undef, 'empty string -> undef');
 done_testing;
