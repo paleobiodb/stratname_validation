@@ -36,7 +36,8 @@ is(format_reference({}), '', 'no populated fields -> empty string');
       final_classification => 'Valid', age_suspect => 0, elapsed_seconds => '12.3' },
     { stratn_no => 2, name => 'Fooo Formation', rank => 'Fm', country_name => 'France',
       final_classification => 'Misspelling',
-      age_suspect => 0, elapsed_seconds => '45.6' },   # bare flag: sibling covers it, no corrected_name
+      age_suspect => 0, elapsed_seconds => '45.6' },   # no final_corrected_name given at all here --
+                                                        # write_group just writes '', regardless of why
     { stratn_no => 3, name => 'Bar Formation', rank => 'Mbr', country_name => 'Germany',
       final_classification => 'Misspelling',
       final_corrected_name => 'Baz Formation',
@@ -56,7 +57,7 @@ is(format_reference({}), '', 'no populated fields -> empty string');
   is_deeply($row1, [1, 'Foo Formation', 'Fm', 'France', 5, 'Valid', '', '', 0, '', '', '', '12.3'],
     'Valid row, including original rank/country_name');
   my $row2 = $csv->getline($fh);
-  is($row2->[5], 'Misspelling'); is($row2->[6], '', 'bare flag: no corrected_name');
+  is($row2->[5], 'Misspelling'); is($row2->[6], '', 'no corrected_name given -> blank, same as any other missing field');
   is($row2->[12], '45.6', 'elapsed_seconds recorded per row');
   my $row3 = $csv->getline($fh);
   is($row3->[2], 'Mbr', 'original rank'); is($row3->[3], 'Germany', 'original country_name');

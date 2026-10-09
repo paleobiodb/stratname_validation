@@ -534,33 +534,51 @@ before this point had used hand-crafted names that happened to already include a
   becomes a final corrected rank + citation — the same "one hit is enough" bar already used
   for validity itself); `wrong_country` is always documented (Q19, no bare-flag exception);
   `pipeline_error` passes through untouched for Phase 7's manual review; `misspelling` (this
-  row's own search found a different spelling) gets a bare flag if the group has another
-  finally-Valid name, else the captured correction+citation (Q6); `unresolved` tries Step 2b's
-  spelling rescue (closest-matching, **differently-named** Valid sibling — deliberately
-  excludes a same-name-different-rank sibling, which is Step 2c's territory, not Step 2b's;
-  this exact conflation was a real bug caught by a test), then Step 2c's rank rescue
-  (`Invalid rank`, no doc, Q16), then the `rank_mismatch`-evidenced singleton rank-correction
-  fallback, else `Not found`. Closest-sibling picking uses plain Levenshtein distance — caught
-  a real bug here too: naming the function's own args `$a`/`$b` shadowed Perl's magic
-  sort-comparator globals and silently broke its *own* internal `sort { $a <=> $b }`
-  (Perl warns about this; renamed to `$s1`/`$s2`).
+  row's own search found a different spelling) always states the correction+citation (Q6);
+  `unresolved` tries Step 2b's spelling rescue (closest-matching, **differently-named** Valid
+  sibling — deliberately excludes a same-name-different-rank sibling, which is Step 2c's
+  territory, not Step 2b's; this exact conflation was a real bug caught by a test), then Step
+  2c's rank rescue (`Invalid rank`, stating the correct rank, Q16), then the
+  `rank_mismatch`-evidenced singleton rank-correction fallback, else `Not found`.
+  Closest-sibling picking uses plain Levenshtein distance — caught a real bug here too: naming
+  the function's own args `$a`/`$b` shadowed Perl's magic sort-comparator globals and silently
+  broke its *own* internal `sort { $a <=> $b }` (Perl warns about this; renamed to `$s1`/`$s2`).
+  **Always document the correction, even from a sibling in the same group (2026-10-09 user
+  decision):** `final_corrected_name` (Misspelling) and `final_corrected_rank` (Invalid rank)
+  used to be a bare flag (left unset) whenever the correction was simply another row's own
+  name/rank already visible elsewhere in the same output file — Q6/Q16's original
+  documentation rules. The user decided this read as harder to scan row-by-row than just
+  always restating it, so both Step 2b's spelling-rescue branch and Step 2c's rank-rescue
+  branch now ALSO copy the matched sibling's own name/rank into
+  `final_corrected_name`/`final_corrected_rank`, on top of (not instead of) the existing,
+  purely-informational `final_matched_sibling`. `final_wrong_country` already had no such
+  bare-flag exception to begin with (Q19) — unaffected by this change, just confirmed still
+  correct.
+  **Multiple independently-valid ranks for the same name (2026-10-09 user correction):**
+  `rank_mode=>'strict'` verifies each rank's own row against its own literature evidence, so
+  nothing in this pipeline assumes only one rank can be correct for a given name — if two
+  (or more) rank-rows for the same name each independently confirm, both simply pass through
+  as `Valid`, untouched by each other. The gap was in the Step 2c Invalid-rank RESCUE path
+  (for a third, unrelated row with the same name at yet another rank that did NOT validate on
+  its own): `@rank_siblings` collects every OTHER-rank sibling that's finally Valid, but the
+  code used to silently take just `$rank_siblings[0]` as "the" correct rank even when more
+  than one existed. Fixed to list every distinct valid rank, semicolon-joined into
+  `final_corrected_rank` (e.g. `"Fm;Mbr"`) — the same multi-value convention
+  `final_wrong_country` already used for more than one confirmed country.
   **`bibliographic_reference` populated "whenever possible" (2026-10-06 user decision):**
   for every classification EXCEPT `Not found`/`pipeline_error` (those two have no evidence to
   cite at all -- a search that found nothing, or a row that never got far enough to produce
-  one), the citation is now shown whenever the underlying raw result actually carries one,
-  independent of the separate bare-flag-vs-full-doc rules above (which are about whether a
-  CORRECTED NAME/RANK gets restated, often redundant once a sibling already shows it -- a
-  literature citation backing the row is useful either way). This reaches further than the
-  narrow set of cases that happened to carry a `hit`/`citation` before: a plain Valid row with
-  no rank correction now cites its own confirming hit too; a bare-flagged Misspelling/Invalid
-  rank row cites the MATCHED SIBLING's own hit (that sibling's literature confirmation is this
-  row's real evidence, even though the corrected name/rank itself isn't restated); Wrong
-  Country cites whichever mismatched hit actually established it (newly threaded through
-  `StratWrongCountry::determine_wrong_country`'s `hit` key, both for `wrong_country` itself and
-  for `cross_border_rescue`'s resulting Valid row). No citation is fabricated where none
-  exists -- root-plus-rocktype Valid, a known positional-modifier exception, or a group-rescue
-  Misspelling whose own row was never individually searched all still leave the field unset,
-  simply because there's genuinely nothing to show.
+  one), the citation is shown whenever the underlying raw result actually carries one —
+  independent of the corrected-name/rank fields above (a literature citation backing the row
+  is useful whether or not the correction itself gets restated). A plain Valid row with no
+  rank correction cites its own confirming hit too; a Misspelling/Invalid-rank row rescued via
+  a sibling cites that sibling's own hit (its literature confirmation is this row's real
+  evidence); Wrong Country cites whichever mismatched hit actually established it (threaded
+  through `StratWrongCountry::determine_wrong_country`'s `hit` key, both for `wrong_country`
+  itself and for `cross_border_rescue`'s resulting Valid row). No citation is fabricated where
+  none exists -- root-plus-rocktype Valid, a known positional-modifier exception, or a
+  group-rescue Misspelling whose own row was never individually searched all still leave the
+  field unset, simply because there's genuinely nothing to show.
 - `StratPipeline` — per-name orchestration (`process_name`) tying the positional-modifier
   check, Step 1(+1b), Wrong Country, and Step 2 together into the raw result
   `StratGroupReconcile` consumes; never dies (wraps itself in `eval`, turning any exception —

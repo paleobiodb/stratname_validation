@@ -15,29 +15,41 @@ package StratGroupReconcile;
 #   3. raw_status 'pipeline_error' -> passed through untouched, for Phase 7's
 #      manual review pass (Section 7 -- never silently become a real classification).
 #   4. raw_status 'misspelling' (this row's OWN Step 1b-both-forms/Step 2 search
-#      found a *different* spelling) -> Misspelling; the corrected-name DOCUMENTATION
-#      is a bare flag if the group has another name that's finally Valid, else the
-#      captured correction (Section 2b's documentation rule -- Q6).
+#      found a *different* spelling) -> Misspelling, always documented with the
+#      correct spelling (`final_corrected_name`, 2026-10-09 user decision -- see
+#      below).
 #   5. raw_status 'unresolved' -> Step 2b's main rescue: if ANY name in the group
-#      is finally Valid, this one is a Misspelling of it (bare flag -- the sibling
-#      row itself is the evidence, no corrected-name doc needed). Otherwise Step 2c:
-#      if this name has a sibling row at a DIFFERENT rank that validated at its own
-#      rank, this row is Invalid rank (Section 11 Q16: bare flag, no doc). If
-#      neither rescue applies but a strict-mode near-miss was recorded
-#      (StratStep1's `rank_mismatch` -- country/age fine, just not this exact
-#      rank, and no rank-sibling validated either), that reduces to the
-#      singleton rank-correction case (Section 1/2c): Valid, with the
-#      literature-attested rank. Otherwise: Not found.
+#      is finally Valid, this one is a Misspelling of it, the correct spelling
+#      being that sibling's own name. Otherwise Step 2c: if this name has a
+#      sibling row at a DIFFERENT rank that validated at its own rank, this row
+#      is Invalid rank, the correct rank(s) being that sibling's own rank --
+#      more than one OTHER rank can genuinely be independently Valid at once
+#      (rank_mode=>'strict' verifies each rank's own row against its own
+#      literature evidence, so nothing assumes only one rank can be correct
+#      for a given name; 2026-10-09 user correction: list every one of them,
+#      not just the first found). If neither rescue applies but a
+#      strict-mode near-miss was recorded (StratStep1's `rank_mismatch` --
+#      country/age fine, just not this exact rank, and no rank-sibling
+#      validated either), that reduces to the singleton rank-correction case
+#      (Section 1/2c): Valid, with the literature-attested rank. Otherwise:
+#      Not found.
 #
-# bibliographic_reference (2026-10-06 user decision: populate it "whenever
-# possible" for every classification EXCEPT Not found/pipeline_error, not just
-# the cases that already happened to carry a `hit`/`citation` through) is
-# handled separately from the above bare-flag/doc rules -- those rules are
-# about whether a CORRECTED NAME/RANK gets restated (often redundant once a
-# sibling already shows it), but a literature citation backing the row is
-# useful regardless of whether the name/rank gets restated too. So a bare-
-# flagged Misspelling/Invalid-rank row still gets whatever citation is
-# available (the matched sibling's own confirming hit, when it has one).
+# **Always document the correction (2026-10-09 user decision):** `final_corrected_name`
+# (Misspelling), `final_corrected_rank` (Invalid rank), and `final_wrong_country`
+# (Wrong country, already always populated -- Section 11 Q19 never had a bare-flag
+# exception to begin with) are now populated unconditionally whenever the
+# classification calls for them, including the Step 2b/2c group-rescue cases where
+# the correct spelling/rank is simply a SIBLING ROW's own name/rank within the same
+# concept group -- previously a "bare flag" (no restated correction) specifically
+# because the sibling row already shows it in the same output file, which read as
+# redundant but made the CSV harder to scan row-by-row. `final_matched_sibling` is
+# kept alongside `final_corrected_name` in the Step 2b case, purely informational
+# (which sibling the correction came from, not a second source of truth).
+# `bibliographic_reference` (2026-10-06 user decision: populate it "whenever
+# possible" for every classification EXCEPT Not found/pipeline_error) is handled
+# independently of the corrected-name/rank fields above -- a citation is shown
+# whenever the underlying raw result actually carries a `hit`, regardless of
+# whether this is the own-search or sibling-rescue case.
 use strict; use warnings;
 use Exporter 'import';
 our @EXPORT_OK = qw(reconcile_group);
@@ -45,9 +57,10 @@ our @EXPORT_OK = qw(reconcile_group);
 sub _norm { my ($s) = @_; $s = lc($s // ''); $s =~ s/\s+/ /g; $s =~ s/^\s+|\s+$//g; return $s }
 
 # Plain Levenshtein distance -- used only to pick which confirmed-valid sibling
-# is the closest spelling match when more than one exists (Section 2b), which is
-# purely informational (`final_matched_sibling`): the documentation decision
-# itself is a bare flag regardless of which sibling matched.
+# is the closest spelling match when more than one exists (Section 2b); that
+# sibling's own name becomes `final_corrected_name` (2026-10-09 user decision --
+# always document the correction, even when it's just another row in the same
+# concept group).
 sub _min3 { my ($x, $y, $z) = @_; my $m = $x; $m = $y if $y < $m; $m = $z if $z < $m; return $m }
 
 # Deliberately not named $a/$b: those are Perl's magic sort-comparator
@@ -85,7 +98,6 @@ sub reconcile_group {
   my ($raw) = @_;
 
   my @valid_siblings = grep { $_->{raw_status} eq 'valid' } @$raw;
-  my $group_has_valid = @valid_siblings ? 1 : 0;
 
   for my $r (@$raw) {
     my $status = $r->{raw_status};
@@ -108,7 +120,7 @@ sub reconcile_group {
     }
     if ($status eq 'misspelling') {
       $r->{final_classification} = 'Misspelling';
-      $r->{final_corrected_name} = $r->{target} unless $group_has_valid;
+      $r->{final_corrected_name} = $r->{target};
       $r->{final_bibliographic_reference} = $r->{citation} if $r->{citation};
       next;
     }
@@ -122,6 +134,7 @@ sub reconcile_group {
     if (@diff_name_valid) {
       my $matched = _closest_by_name($r->{name}, \@diff_name_valid);
       $r->{final_classification}  = 'Misspelling';
+      $r->{final_corrected_name}  = $matched->{name};
       $r->{final_matched_sibling} = $matched->{name};
       $r->{final_bibliographic_reference} = $matched->{hit} if $matched->{hit};
       next;
@@ -129,6 +142,16 @@ sub reconcile_group {
     my @rank_siblings = grep { _norm($_->{name}) eq $norm_name && $_->{rank} ne $r->{rank} } @valid_siblings;
     if (@rank_siblings) {
       $r->{final_classification} = 'Invalid rank';
+      # More than one OTHER rank can genuinely be independently Valid for the
+      # same name (rank_mode=>'strict' verifies each rank's own row against
+      # its own literature evidence -- nothing here assumes only one rank can
+      # be correct). Picking just the first one silently (2026-10-09 user
+      # correction) would hide that ambiguity; list every distinct valid rank
+      # instead, semicolon-joined -- the same multi-value convention
+      # final_wrong_country already uses.
+      my %seen_rank;
+      my @distinct_ranks = grep { !$seen_rank{$_}++ } map { $_->{rank} } @rank_siblings;
+      $r->{final_corrected_rank} = join(';', @distinct_ranks);
       $r->{final_bibliographic_reference} = $rank_siblings[0]{hit} if $rank_siblings[0]{hit};
       next;
     }

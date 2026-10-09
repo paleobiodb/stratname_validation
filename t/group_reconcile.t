@@ -60,11 +60,9 @@ sub cls { my ($raw) = @_; my %by; $by{$_->{stratn_no}} = $_->{final_classificati
   is($raw->[0]{final_classification}, 'pipeline_error');
 }
 
-# Misspelling (own Step 2 search found a different spelling): corrected_name
-# is a bare flag when a sibling is Valid, full doc when the row is
-# effectively a singleton -- but the citation itself is shown either way
-# (2026-10-06 user decision: bibliographic_reference whenever possible,
-# regardless of whether the corrected name/rank gets restated too).
+# Misspelling (own Step 2 search found a different spelling): the corrected
+# name is ALWAYS stated (2026-10-09 user decision), regardless of whether a
+# sibling in the group already happens to be Valid under that spelling.
 {
   my $raw = reconcile_group([
     { stratn_no => 1, name => 'Foo Formation', rank => 'Fm', raw_status => 'valid', hit => {} },
@@ -72,8 +70,8 @@ sub cls { my ($raw) = @_; my %by; $by{$_->{stratn_no}} = $_->{final_classificati
       target => 'Foo Formation', citation => { title => 'from step2' } },
   ]);
   is($raw->[1]{final_classification}, 'Misspelling');
-  is($raw->[1]{final_corrected_name}, undef, 'bare flag: sibling covers it');
-  is($raw->[1]{final_bibliographic_reference}{title}, 'from step2', 'citation still shown despite the bare flag');
+  is($raw->[1]{final_corrected_name}, 'Foo Formation', 'correction always stated, even with a Valid sibling');
+  is($raw->[1]{final_bibliographic_reference}{title}, 'from step2');
 
   $raw = reconcile_group([
     { stratn_no => 1, name => 'Solo Formation', rank => 'Fm', raw_status => 'misspelling',
@@ -84,9 +82,10 @@ sub cls { my ($raw) = @_; my %by; $by{$_->{stratn_no}} = $_->{final_classificati
   is($raw->[0]{final_bibliographic_reference}{title}, 'from step2');
 }
 
-# unresolved, rescued by a Valid sibling's SPELLING (Step 2b main rule) -- bare
-# flag on the corrected name, but the sibling's OWN citation is still shown
-# (2026-10-06): that sibling's hit is this row's real evidence too.
+# unresolved, rescued by a Valid sibling's SPELLING (Step 2b main rule) --
+# the correct spelling is always stated (2026-10-09), even though it's just
+# that sibling's own name within the same concept group; its citation is
+# shown too (2026-10-06): that sibling's hit is this row's real evidence.
 {
   my $raw = reconcile_group([
     { stratn_no => 1, name => 'Upper Visby', rank => 'Fm', raw_status => 'valid',
@@ -95,7 +94,7 @@ sub cls { my ($raw) = @_; my %by; $by{$_->{stratn_no}} = $_->{final_classificati
   ]);
   is($raw->[1]{final_classification}, 'Misspelling');
   is($raw->[1]{final_matched_sibling}, 'Upper Visby');
-  is($raw->[1]{final_corrected_name}, undef, 'bare flag');
+  is($raw->[1]{final_corrected_name}, 'Upper Visby', 'correction always stated, even from a sibling in the same group');
   is($raw->[1]{final_bibliographic_reference}{title}, 'Visby hit', "cites the matched sibling's own hit");
 }
 
@@ -110,17 +109,36 @@ sub cls { my ($raw) = @_; my %by; $by{$_->{stratn_no}} = $_->{final_classificati
 }
 
 # unresolved, no valid sibling SPELLING, but a different-rank sibling of the
-# SAME name validated -> Invalid rank, no doc (Step 2c / Q16), still cites
-# that sibling's own hit (2026-10-06) -- the evidence this row's rank is
-# wrong IS the other rank's own confirming literature.
+# SAME name validated -> Invalid rank (Step 2c / Q16), always stating the
+# correct rank (2026-10-09 -- that sibling's own rank) and citing that
+# sibling's own hit (2026-10-06) -- the evidence this row's rank is wrong IS
+# the other rank's own confirming literature.
 {
   my $raw = reconcile_group([
     { stratn_no => 1, name => 'Foo Unit', rank => 'Fm',  raw_status => 'valid', hit => { title => 'Fm hit' } },
     { stratn_no => 2, name => 'Foo Unit', rank => 'Mbr', raw_status => 'unresolved', rank_mismatch => [] },
   ]);
   is($raw->[1]{final_classification}, 'Invalid rank');
+  is($raw->[1]{final_corrected_rank}, 'Fm', 'correct rank always stated, even from a sibling in the same group');
   is($raw->[1]{final_bibliographic_reference}{title}, 'Fm hit');
-  is($raw->[1]{final_corrected_name}, undef);
+  is($raw->[1]{final_corrected_name}, undef, 'only the rank is corrected here, not the name');
+}
+
+# unresolved, SAME name independently Valid at MORE THAN ONE other rank --
+# both are genuinely confirmed (rank_mode=>'strict' verifies each rank's own
+# row against its own evidence; nothing assumes only one rank can be
+# correct), so Invalid rank must list every one of them rather than
+# silently picking just the first found (2026-10-09 user correction).
+{
+  my $raw = reconcile_group([
+    { stratn_no => 1, name => 'Foo Unit', rank => 'Fm',  raw_status => 'valid', hit => { title => 'Fm hit' } },
+    { stratn_no => 2, name => 'Foo Unit', rank => 'Mbr', raw_status => 'valid', hit => { title => 'Mbr hit' } },
+    { stratn_no => 3, name => 'Foo Unit', rank => 'Gp',  raw_status => 'unresolved', rank_mismatch => [] },
+  ]);
+  is($raw->[0]{final_classification}, 'Valid', 'first rank independently confirmed');
+  is($raw->[1]{final_classification}, 'Valid', 'second rank ALSO independently confirmed -- not suppressed');
+  is($raw->[2]{final_classification}, 'Invalid rank');
+  is($raw->[2]{final_corrected_rank}, 'Fm;Mbr', 'both valid ranks listed, not just the first');
 }
 
 # unresolved, multi-rank name but NEITHER rank-row validated, yet a strict-mode
