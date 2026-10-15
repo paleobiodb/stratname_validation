@@ -657,7 +657,12 @@ before this point had used hand-crafted names that happened to already include a
 - `run_pipeline.pl` — the runnable driver: `perl run_pipeline.pl [--out file.csv]
   [--checkpoint file] [--exceptions file] [--model NAME] [--limit N] [--progress-every N]
   [--sample-per-country N] [--sample-file file.json] [--llm-backend ollama|claude]
-  [--price-input $/MTok] [--price-output $/MTok] [--retry-errors] [--retry-range MIN:MAX]`.
+  [--api-url URL] [--price-input $/MTok] [--price-output $/MTok] [--retry-errors]
+  [--retry-range MIN:MAX]`. `--api-url` (2026-10-15 user request) overrides whichever
+  backend's own default endpoint (`StratOllama`'s `http://localhost:11434` or
+  `StratClaude`'s `https://api.anthropic.com`) -- passed straight through as `base_url` to
+  the constructor; both modules already accepted this as a constructor option, `run_pipeline.pl`
+  just never exposed it on the command line before.
   **Verified live, twice in sequence**: first run processed real `stratc_no=1` (`'Arqov`,
   Israel) end to end (real search, real `llama3.1:8b` judgment) -> classified Valid, correct
   CSV row written, checkpoint saved as 1; second run (same checkpoint/output files) correctly

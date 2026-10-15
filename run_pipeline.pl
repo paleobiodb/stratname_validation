@@ -12,7 +12,7 @@
 #                         [--exceptions exceptions.json] [--model MODEL]
 #                         [--limit N] [--progress-every N]
 #                         [--sample-per-country N] [--sample-file file.json]
-#                         [--llm-backend ollama|claude]
+#                         [--llm-backend ollama|claude] [--api-url URL]
 #                         [--price-input $/MTok] [--price-output $/MTok]
 #                         [--retry-errors]
 #
@@ -63,6 +63,13 @@
 # search (xDD needs no key). See CLAUDE.md for the performance finding: the
 # Ollama backend is a genuinely long-running job on CPU-only hardware --
 # --limit is there for a bounded trial run, not the real thing.
+#
+# --api-url URL overrides the backend's own default endpoint
+# (StratOllama's http://localhost:11434 or StratClaude's
+# https://api.anthropic.com) -- e.g. a remote/non-default Ollama host, or an
+# Anthropic-API-compatible proxy. Passed straight through as `base_url` to
+# whichever backend's constructor; unset by default, so existing behavior is
+# unchanged unless this is given.
 use strict;
 use warnings;
 use utf8;
@@ -102,6 +109,7 @@ my $llm_backend     = 'ollama';
 my ($price_input, $price_output);
 my $retry_errors;
 my $retry_range;
+my $api_url;
 
 GetOptions(
   'out=s'                => \$out,
@@ -113,6 +121,7 @@ GetOptions(
   'sample-per-country=i' => \$sample_per_country,
   'sample-file=s'        => \$sample_file,
   'llm-backend=s'        => \$llm_backend,
+  'api-url=s'            => \$api_url,
   'price-input=f'        => \$price_input,
   'price-output=f'       => \$price_output,
   'retry-errors'         => \$retry_errors,
@@ -120,7 +129,8 @@ GetOptions(
 ) or die "usage: $0 [--out file.csv] [--checkpoint file] [--exceptions file] "
        . "[--model NAME] [--limit N] [--progress-every N] "
        . "[--sample-per-country N] [--sample-file file.json] "
-       . "[--llm-backend ollama|claude] [--price-input \$/MTok] [--price-output \$/MTok] "
+       . "[--llm-backend ollama|claude] [--api-url URL] "
+       . "[--price-input \$/MTok] [--price-output \$/MTok] "
        . "[--retry-errors] [--retry-range MIN:MAX]\n";
 
 die "--llm-backend must be 'ollama' or 'claude', got '$llm_backend'\n"
@@ -186,7 +196,9 @@ if ($retry_mode) {
   $reader = StratReader->new;
 }
 my $db     = StratIntervalDB->new;
-my $ollama = $llm_backend eq 'claude' ? StratClaude->new(model => $model) : StratOllama->new(model => $model);
+my %backend_opts = (model => $model);
+$backend_opts{base_url} = $api_url if defined $api_url;
+my $ollama = $llm_backend eq 'claude' ? StratClaude->new(%backend_opts) : StratOllama->new(%backend_opts);
 my $tools  = StratAgeTool::register_on($ollama, $db);
 my $s2     = s2_client(min_interval => 1);
 my $xdd    = xdd_client(min_interval => 1);
