@@ -25,6 +25,15 @@ Phase 2 (per-name language check) is implemented; Phase 3 is partly built (offli
   values `Fm`/`Gp`/`Mbr` actually occur in the live data (no `SGp`/`SubGp`/`Bed` yet).
   Exactly one row (`stratn_no` 13591) has a null `name` — the reader needs to handle/skip
   that. Every row has both ages populated (no null `early_age`/`late_age`).
+- **Switched to `pbdb.v1_strat_names_view`, not `strat_names_view` (2026-10-10 user
+  decision)**: `strat_names_view` is itself live/mutable — confirmed repeatedly over this
+  project (concept groups disappearing/changing between a sample being drawn and the
+  pipeline later processing it, e.g. group 16685, and 6 of the 378 groups in the
+  2026-10-06/07 DOI-feature sample run). The user created `v1_strat_names_view` as a
+  pinned, stable snapshot that won't change even as the main view does, specifically so a
+  sample/run stays reproducible against the same rows throughout. `StratReader` (both
+  `sample_stratc_nos` and `new`) now reads from this view exclusively, via a `$VIEW`
+  constant rather than a hardcoded string in two places.
 - **`doi` column added to `strat_names_view` (2026-10-06, user-reported)**: holds the
   DOI(s) of the paper(s) cited when the name was originally entered into the database —
   empty for most rows, one or more otherwise (the exact separator when there's more than
@@ -523,11 +532,12 @@ before this point had used hand-crafted names that happened to already include a
   own) used to be silently discarded via `next`; now it's recorded, since Step 2c's fallback
   (a multi-rank name where no rank-sibling validates either) needs exactly this evidence to
   produce its singleton rank correction.
-- `StratReader` — reads `pbdb.strat_names_view` ordered by `stratc_no` (the plan's "pre-sorted
-  by concept group" assumption), loading all rows into memory (small, ~27k). Skips/warns on
-  rows missing name/rank/cc (confirmed exactly one such row in the live data, `stratn_no`
-  13591). Injectable `rows` for tests, live DBI otherwise (`StratIntervalDB`'s connection
-  pattern).
+- `StratReader` — reads `pbdb.v1_strat_names_view` (2026-10-10 user decision -- see "Input
+  facts" above; was `strat_names_view` until this view's live mutability became a real
+  reproducibility problem) ordered by `stratc_no` (the plan's "pre-sorted by concept group"
+  assumption), loading all rows into memory (small, ~27k). Skips/warns on rows missing
+  name/rank/cc (confirmed exactly one such row in the live data, `stratn_no` 13591).
+  Injectable `rows` for tests, live DBI otherwise (`StratIntervalDB`'s connection pattern).
 - `StratGroupReconcile` — Step 2b/2c and the final documentation decision (Section 2/4), a
   pure function (`reconcile_group`) over one group's buffered raw per-name results, no
   search/LLM/DB. Per name: `valid` passes through (a soft-mode `rank_correction_candidate`

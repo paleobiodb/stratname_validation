@@ -1,7 +1,9 @@
 #!/usr/bin/env perl
 # Written by Claude, under the guidance of Michael McClennen.
 # Runs the full stratigraphic name verification pipeline (plan Section 4:
-# "single sequential pass") against the real input, pbdb.strat_names_view,
+# "single sequential pass") against the real input, pbdb.v1_strat_names_view
+# (a pinned, stable snapshot the user maintains separately from the live,
+# mutable strat_names_view -- see StratReader.pm and CLAUDE.md, 2026-10-10),
 # ordered by stratc_no. Resumable: writes output incrementally per concept
 # group and checkpoints the last-completed stratc_no, so a restart skips
 # everything already done.

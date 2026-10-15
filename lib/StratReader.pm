@@ -1,15 +1,25 @@
 package StratReader;
 # Written by Claude, under the guidance of Michael McClennen.
-# Reads the real input: pbdb.strat_names_view, ordered by stratc_no (Section 4's
+# Reads the real input: pbdb.v1_strat_names_view, ordered by stratc_no (Section 4's
 # "single sequential pass" assumption -- the input is pre-sorted by concept group).
 # Small (~27k rows), read-only for this pipeline's purposes, so the whole thing is
 # loaded into memory once, same spirit as StratIntervalDB/StratCountry. Injectable
 # `rows` for tests; a real DBI connection (same STRAT_DB_* env-var convention as
 # StratIntervalDB) otherwise.
+# **v1_strat_names_view, not strat_names_view (2026-10-10 user decision):**
+# strat_names_view is itself live/mutable (confirmed repeatedly: concept groups
+# have disappeared/changed between a sample being drawn and the pipeline later
+# processing it -- see CLAUDE.md's Input facts). The user created
+# v1_strat_names_view as a pinned, stable snapshot that won't change even as the
+# main view does, specifically so a sample/run stays reproducible. Both queries
+# below read from $VIEW, not the live view, by design -- don't "simplify" this
+# back to strat_names_view.
 use strict; use warnings;
 use DBI;
 use Exporter 'import';
 our @EXPORT_OK = qw(sample_stratc_nos);
+
+my $VIEW = 'v1_strat_names_view';
 
 sub _connect {
   my (%o) = @_;
@@ -32,7 +42,7 @@ sub sample_stratc_nos {
   my $rows = $dbh->selectall_arrayref(
     "SELECT stratc_no FROM (
        SELECT cc, stratc_no, ROW_NUMBER() OVER (PARTITION BY cc ORDER BY RAND()) AS rn
-       FROM (SELECT DISTINCT stratc_no, cc FROM strat_names_view WHERE cc != '') d
+       FROM (SELECT DISTINCT stratc_no, cc FROM $VIEW WHERE cc != '') d
      ) ranked WHERE rn <= ?", undef, $n);
   return [ map { $_->[0] } @$rows ];
 }
@@ -54,7 +64,7 @@ sub new {
   my $rows = $o{rows};
   unless ($rows) {
     my $dbh = _connect(%o);
-    my $sql = 'SELECT stratn_no, stratc_no, rank, name, cc, early_age, late_age, doi FROM strat_names_view';
+    my $sql = "SELECT stratn_no, stratc_no, rank, name, cc, early_age, late_age, doi FROM $VIEW";
     my @bind;
     if ($o{stratc_nos} && @{ $o{stratc_nos} }) {
       $sql .= ' WHERE stratc_no IN (' . join(',', ('?') x @{ $o{stratc_nos} }) . ')';
