@@ -10,7 +10,6 @@ package StratIntervalDB;
 # deterministic, and trivially testable by injecting `rows` directly instead of a
 # live database handle (same spirit as StratHTTP's injectable transport).
 use strict; use warnings;
-use DBI;
 use Exporter 'import';
 our @EXPORT_OK = ();
 
@@ -43,17 +42,24 @@ my @CHRONOSTRAT_RANKS = qw(eon/eonothem era/erathem period/system subperiod/syst
 # from a non-standard scale -- StratAgeTool already treats a miss as a clean,
 # non-fatal result (Section 7), so this doesn't introduce a new failure mode.
 
-# new(rows => [ {interval_name,bottom_age,top_age,scale_no}, ... ])  -- inject rows (tests)
+# new(rows => [ {interval_name,bottom_age,top_age,scale_no}, ... ])  -- inject rows (tests,
+#   and 2026-10-15 offline/packaged mode -- see below)
 # new(dbh => $dbh)                                                   -- inject a live handle
 # new()  -- connect via DBI using STRAT_DB_{HOST,PORT,NAME,USER,PASSWORD} env vars,
 #   defaulting to this project's own dev MariaDB (host 127.0.0.1 outside Docker /
 #   "mariadb" on the Docker network, port 3306, db "pbdb", user "pbdbuser", password
 #   "floop" -- already checked into frontend/pbapi/config.yml, not a secret worth
 #   separately protecting here, unlike the Semantic Scholar API key).
+# DBI is loaded lazily, in the branch below that actually needs it, rather than
+# with a top-level `use DBI` -- `new(rows => ...)` never reaches that branch,
+# so a machine with no DBI/DBD::MariaDB installed at all (e.g. a GPU box with
+# no access to the database) can still run the pipeline purely off injected
+# rows, without needing those modules present.
 sub new {
   my ($class, %o) = @_;
   my $rows = $o{rows};
   unless ($rows) {
+    require DBI;
     my $dbh = $o{dbh} // DBI->connect(
       $o{dsn} // sprintf('dbi:MariaDB:database=%s;host=%s;port=%s',
         $ENV{STRAT_DB_NAME} // 'pbdb', $ENV{STRAT_DB_HOST} // '127.0.0.1', $ENV{STRAT_DB_PORT} // 3306),

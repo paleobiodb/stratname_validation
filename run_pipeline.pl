@@ -110,6 +110,7 @@ my ($price_input, $price_output);
 my $retry_errors;
 my $retry_range;
 my $api_url;
+my ($rows_file, $interval_file);
 
 GetOptions(
   'out=s'                => \$out,
@@ -126,12 +127,15 @@ GetOptions(
   'price-output=f'       => \$price_output,
   'retry-errors'         => \$retry_errors,
   'retry-range=s'        => \$retry_range,
+  'rows-file=s'          => \$rows_file,
+  'interval-file=s'      => \$interval_file,
 ) or die "usage: $0 [--out file.csv] [--checkpoint file] [--exceptions file] "
        . "[--model NAME] [--limit N] [--progress-every N] "
        . "[--sample-per-country N] [--sample-file file.json] "
        . "[--llm-backend ollama|claude] [--api-url URL] "
        . "[--price-input \$/MTok] [--price-output \$/MTok] "
-       . "[--retry-errors] [--retry-range MIN:MAX]\n";
+       . "[--retry-errors] [--retry-range MIN:MAX] "
+       . "[--rows-file file.json] [--interval-file file.json]\n";
 
 die "--llm-backend must be 'ollama' or 'claude', got '$llm_backend'\n"
   unless $llm_backend eq 'ollama' || $llm_backend eq 'claude';
@@ -148,8 +152,51 @@ my %DEFAULT_PRICE = (
 die "--retry-errors and --retry-range are mutually exclusive\n" if $retry_errors && defined $retry_range;
 my $retry_mode = $retry_errors || defined $retry_range;
 
+sub _load_json_file {
+  my ($path) = @_;
+  # Raw bytes, not :encoding(UTF-8) -- JSON::PP::decode_json already does its
+  # own UTF-8 decode of raw bytes; decoding twice (once via the filehandle
+  # layer, once inside decode_json) mangles any non-ASCII character, the
+  # same double-decode bug class documented elsewhere in this project
+  # (StratStep1::_final_judgment and friends).
+  open my $fh, '<:raw', $path or die "can't read $path: $!\n";
+  local $/; my $json = <$fh>; close $fh;
+  return JSON::PP::decode_json($json);
+}
+
 my $reader;
-if ($retry_mode) {
+if ($rows_file) {
+  # Offline/packaged mode (2026-10-15): every row needed is already sitting
+  # in $rows_file (a static export, not a live query), so this never touches
+  # the database at all -- the point, for a machine with no DB access.
+  my $all_rows = _load_json_file($rows_file);
+  print STDERR 'Loaded ' . scalar(@$all_rows) . " rows from $rows_file\n";
+  if ($retry_mode) {
+    die "--retry-errors/--retry-range needs --out ($out) to already exist\n" unless -e $out;
+    my @groups;
+    if ($retry_errors) {
+      @groups = pipeline_error_groups($out);
+      unless (@groups) {
+        print STDERR "No pipeline_error rows found in $out -- nothing to retry.\n";
+        exit 0;
+      }
+    } else {
+      my ($lo, $hi) = split /:/, $retry_range;
+      die "--retry-range needs MIN:MAX (got '$retry_range')\n" unless defined $hi && length $hi;
+      my %all_groups = map { $_->{stratc_no} => 1 } @$all_rows;
+      @groups = sort { $a <=> $b } grep { $_ >= $lo && $_ <= $hi && $all_groups{$_} } keys %all_groups;
+      unless (@groups) {
+        print STDERR "No groups from $rows_file fall within $retry_range -- nothing to retry.\n";
+        exit 0;
+      }
+    }
+    print STDERR scalar(@groups) . ' group(s) will be retried/redone: ' . join(',', @groups) . "\n";
+    my %want = map { $_ => 1 } @groups;
+    $reader = StratReader->new(rows => [ grep { $want{ $_->{stratc_no} } } @$all_rows ]);
+  } else {
+    $reader = StratReader->new(rows => $all_rows);
+  }
+} elsif ($retry_mode) {
   die "--retry-errors/--retry-range needs --out ($out) to already exist\n" unless -e $out;
   my @groups;
   if ($retry_errors) {
@@ -164,9 +211,7 @@ if ($retry_mode) {
     my ($lo, $hi) = split /:/, $retry_range;
     die "--retry-range needs MIN:MAX (got '$retry_range')\n" unless defined $hi && length $hi;
     die "--retry-range needs --sample-file ($sample_file) to already exist\n" unless -e $sample_file;
-    open my $fh, '<', $sample_file or die "can't read $sample_file: $!\n";
-    local $/; my $json = <$fh>; close $fh;
-    my $all = JSON::PP::decode_json($json);
+    my $all = _load_json_file($sample_file);
     @groups = sort { $a <=> $b } grep { $_ >= $lo && $_ <= $hi } @$all;
     unless (@groups) {
       print STDERR "No groups from $sample_file fall within $retry_range -- nothing to retry.\n";
@@ -179,9 +224,7 @@ if ($retry_mode) {
 } elsif ($sample_per_country) {
   my $stratc_nos;
   if (-e $sample_file) {
-    open my $fh, '<', $sample_file or die "can't read $sample_file: $!\n";
-    local $/; my $json = <$fh>; close $fh;
-    $stratc_nos = JSON::PP::decode_json($json);
+    $stratc_nos = _load_json_file($sample_file);
     print STDERR 'Loaded existing sample (' . scalar(@$stratc_nos) . " groups) from $sample_file\n";
   } else {
     $stratc_nos = sample_stratc_nos($sample_per_country);
@@ -195,7 +238,7 @@ if ($retry_mode) {
 } else {
   $reader = StratReader->new;
 }
-my $db     = StratIntervalDB->new;
+my $db = $interval_file ? StratIntervalDB->new(rows => _load_json_file($interval_file)) : StratIntervalDB->new;
 my %backend_opts = (model => $model);
 $backend_opts{base_url} = $api_url if defined $api_url;
 my $ollama = $llm_backend eq 'claude' ? StratClaude->new(%backend_opts) : StratOllama->new(%backend_opts);

@@ -15,15 +15,21 @@ package StratReader;
 # below read from $VIEW, not the live view, by design -- don't "simplify" this
 # back to strat_names_view.
 use strict; use warnings;
-use DBI;
 use Exporter 'import';
 our @EXPORT_OK = qw(sample_stratc_nos);
 
 my $VIEW = 'v1_strat_names_view';
 
+# DBI is loaded lazily, here, rather than with a top-level `use DBI` --
+# `new(rows => ...)` (offline/packaged mode, 2026-10-15) never calls this sub
+# at all, so a machine with no DBI/DBD::MariaDB installed (e.g. a GPU box
+# with no access to the database at all) can still run the pipeline purely
+# off injected rows, without even having those modules present.
 sub _connect {
   my (%o) = @_;
-  return $o{dbh} // DBI->connect(
+  return $o{dbh} if $o{dbh};
+  require DBI;
+  return DBI->connect(
     $o{dsn} // sprintf('dbi:MariaDB:database=%s;host=%s;port=%s',
       $ENV{STRAT_DB_NAME} // 'pbdb', $ENV{STRAT_DB_HOST} // '127.0.0.1', $ENV{STRAT_DB_PORT} // 3306),
     $o{user} // $ENV{STRAT_DB_USER} // 'pbdbuser',

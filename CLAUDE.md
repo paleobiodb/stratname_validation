@@ -200,7 +200,11 @@ Modules in `lib/`, each with a test in `t/`, all runnable with no network:
   does `lookup_age` (exact, case-insensitive), `period_of` (narrowest containing interval —
   wire as `StratAge::age_tier`'s `period_of` callback), and `overlapping_intervals`
   (reverse lookup for Step 1b) as pure-Perl computations from there; inject `rows` in tests,
-  no DB needed. Filters to the standard chronostratigraphic `scales.scale_rank`s
+  no DB needed -- also how `run_pipeline.pl --interval-file` (2026-10-15) feeds it a static
+  export of exactly this filtered row set, for the same offline/packaged-run reason as
+  `StratReader` above; `DBI` is `require`d lazily, not `use`d at the top of the file, so this
+  mode needs no `DBI`/`DBD::MariaDB` installed at all. Filters to the standard
+  chronostratigraphic `scales.scale_rank`s
   (period/system, epoch/series, age/stage, etc.) AND `scale_no = 1` when loading from a live
   DB — about 1,000 of the table's 1,769 rows are magnetostratigraphic chrons / biostrat zones
   (e.g. `C32r.1n`, `G. cretacea PRZ`) under scale_nos with no entry in `scales` at all, dropped
@@ -537,7 +541,10 @@ before this point had used hand-crafted names that happened to already include a
   reproducibility problem) ordered by `stratc_no` (the plan's "pre-sorted by concept group"
   assumption), loading all rows into memory (small, ~27k). Skips/warns on rows missing
   name/rank/cc (confirmed exactly one such row in the live data, `stratn_no` 13591).
-  Injectable `rows` for tests, live DBI otherwise (`StratIntervalDB`'s connection pattern).
+  Injectable `rows` for tests, live DBI otherwise (`StratIntervalDB`'s connection pattern) --
+  also now how `run_pipeline.pl --rows-file` (2026-10-15) feeds it a static export instead of
+  a live query (see its entry above). `DBI` itself is `require`d lazily inside `_connect`,
+  not `use`d at the top of the file, so `new(rows => ...)` never needs `DBI` installed at all.
 - `StratGroupReconcile` — Step 2b/2c and the final documentation decision (Section 2/4), a
   pure function (`reconcile_group`) over one group's buffered raw per-name results, no
   search/LLM/DB. Per name: `valid` passes through (a soft-mode `rank_correction_candidate`
@@ -657,12 +664,25 @@ before this point had used hand-crafted names that happened to already include a
 - `run_pipeline.pl` — the runnable driver: `perl run_pipeline.pl [--out file.csv]
   [--checkpoint file] [--exceptions file] [--model NAME] [--limit N] [--progress-every N]
   [--sample-per-country N] [--sample-file file.json] [--llm-backend ollama|claude]
-  [--api-url URL] [--price-input $/MTok] [--price-output $/MTok] [--retry-errors]
+  [--api-url URL] [--rows-file file.json] [--interval-file file.json]
+  [--price-input $/MTok] [--price-output $/MTok] [--retry-errors]
   [--retry-range MIN:MAX]`. `--api-url` (2026-10-15 user request) overrides whichever
   backend's own default endpoint (`StratOllama`'s `http://localhost:11434` or
   `StratClaude`'s `https://api.anthropic.com`) -- passed straight through as `base_url` to
   the constructor; both modules already accepted this as a constructor option, `run_pipeline.pl`
   just never exposed it on the command line before.
+  **Offline/packaged mode (2026-10-15 user request):** `--rows-file`/`--interval-file` load
+  `StratReader`/`StratIntervalDB`'s rows from a static JSON export instead of querying the
+  database at all -- built to package up a reproducible run (the France sample; see
+  `StratReader`/`StratIntervalDB` entries below) for someone on a different machine with no
+  DB access but a GPU-accelerated model reachable via `--api-url`. `--retry-errors`/
+  `--retry-range` work with `--rows-file` too (filtering the loaded rows to the wanted
+  `stratc_no`s in Perl instead of a SQL `WHERE...IN`), so a packaged run is still resumable
+  and retriable the normal way. `DBI` itself is loaded lazily inside `StratReader`/
+  `StratIntervalDB` (a `require`, not a top-level `use`) specifically so a machine with
+  neither `DBI` nor `DBD::MariaDB` installed can still run this mode -- verified live by
+  stubbing `$INC{"DBI.pm"}` to an unreadable path and confirming the pipeline still completes
+  a real group end to end.
   **Verified live, twice in sequence**: first run processed real `stratc_no=1` (`'Arqov`,
   Israel) end to end (real search, real `llama3.1:8b` judgment) -> classified Valid, correct
   CSV row written, checkpoint saved as 1; second run (same checkpoint/output files) correctly
