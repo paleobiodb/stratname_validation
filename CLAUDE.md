@@ -132,41 +132,55 @@ Modules in `lib/`, each with a test in `t/`, all runnable with no network:
     (Maastrichtian) is now correctly clean, not merely "close enough" by chance.
 - `StratHTTP` — per-service paced (1 s, measured from end of the previous response) JSON GET
   with exponential backoff (retries on 429/5xx/transport errors). Transport/sleep/clock injectable.
-  **Real xDD server bug found, root-caused, and fixed at the source (2026-10-06):** while
-  running a fresh sample against the new DOI preliminary check (`StratStep1::fetch_doi_hits`),
-  the pipeline hung indefinitely -- caught live, reproduced OUTSIDE Perl entirely with plain
-  `curl` (no `--max-time`) against the exact URL: xDD's own server accepts the connection and
-  then never responds AT ALL, not slow, not an error, just silence forever. Root cause (found
-  by the user's own follow-up testing, more precise than my initial read of it): xDD's server
-  hangs specifically when a `doi` parameter is combined with a `term` whose words are
-  SPACE/`+`-separated -- the default `application/x-www-form-urlencoded` encoding
-  `HTTP::Tiny`'s own `www_form_urlencode` produces for a value containing spaces. Comma-
-  separating the words instead (`%2C`-percent-encoded commas confirmed fine, not just literal
-  unencoded ones) avoids it entirely and still returns real results, with or without `doi`.
-  Systematically isolated: `doi` alone, a single-word `term` with `doi`, a multi-word `term`
-  with NO `doi`, and a multi-word `term` joined by COMMAS with `doi` all return instantly;
-  only `doi` + a space/`+`-separated multi-word `term` hangs (reproduced twice on the exact
-  same real query). **Real fix (not a workaround): `StratSources::xdd_snippets` now joins
-  every word -- from the base term AND from every `extra_terms` entry -- with commas, never
-  spaces** (see its own entry below) -- this is what actually prevents the hang, for any xDD
-  query, not just DOI-restricted ones.
-  Independently, this investigation also exposed a real gap worth keeping fixed regardless:
-  a raw `HTTP::Tiny->new(timeout => 10)->get(...)` against the still-hanging (space-separated)
-  URL, with no retry/backoff logic at all, still hadn't returned after 30 real wall-clock
-  seconds -- `HTTP::Tiny`'s own `timeout` option is NOT a reliable backstop against every real
-  hang (this looks like the kind of gap where the underlying socket read genuinely never
-  times out, as opposed to a slow-but-nonzero trickle, which `timeout` would catch). Fixed by
-  adding a second, independent deadline as defense-in-depth (not the primary fix for THIS bug
-  anymore, now that the real cause is understood, but cheap insurance against some OTHER
-  server doing something similarly pathological in the future): `_call_transport` wraps each
-  transport call in a real `alarm()` (`hard_timeout`, default 65s -- a few seconds past
-  HTTP::Tiny's own 60s), converting a timeout into a synthetic `{status=>599}` so it flows
-  through the EXISTING retry/backoff logic exactly like any other transport failure. Verified
-  live end to end against the real (pre-fix) hanging URL: with `hard_timeout => 8`, `get_json`
-  reliably died with "giving up ... HTTP 599" after a bounded, predictable time instead of
-  hanging. Since `fetch_doi_hits` already doesn't die on a failed xDD call (by design -- the
-  DOI check is a shortcut, never the only chance to confirm a name), a failure here still
-  correctly falls through to the ordinary pipeline rather than stalling the whole run.
+  **Real xDD server bug found; root cause corrected 2026-10-19, still unresolved.** First
+  caught 2026-10-06 while running a fresh sample against the new DOI preliminary check
+  (`StratStep1::fetch_doi_hits`): the pipeline hung indefinitely -- reproduced OUTSIDE Perl
+  entirely with plain `curl` (no `--max-time`) against the exact URL: xDD's own server accepts
+  the connection and then never responds AT ALL, not slow, not an error, just silence forever.
+  At the time, this looked isolated to `doi` combined with a space/`+`-separated multi-word
+  `term`, and comma-separating the words instead (`StratSources::xdd_snippets`, below) appeared
+  to fix it in live testing that day.
+  **That diagnosis was wrong, or at best incomplete -- corrected 2026-10-19.** Collected every
+  URL that had ever actually hung across two full sample runs (19 total, in `xdd_hang_urls.txt`)
+  and replayed all 19 directly against the live xDD server: **all 19 hung again**, including 17
+  that were already using the comma-separated form the 2026-10-06 fix was supposed to have
+  solved. Further isolation on two of the hanging DOIs (`10.1006/cres.1993.1031`,
+  `10.3133/pp531`): the SAME `doi` value alone (no `term` at all) returns instantly; adding
+  ANY `term` at all -- even a single, totally unrelated word, comma or not -- made it hang
+  every time. A brand-new, never-before-tried `doi`+multi-word-`term` combination, by
+  contrast, returned instantly. So the real trigger is neither term-word-count nor
+  encoding: it's that **specific documents in xDD's corpus make their backend hang whenever a
+  `term` filter is combined with a `doi` restricting to them** -- almost certainly something
+  in how they generate highlighted snippets against those particular documents' full text,
+  unrelated to how the search terms happen to be formatted. The comma-joining change in
+  `StratSources::xdd_snippets` is harmless and stays, but it is NOT the fix it was believed to
+  be -- it just happened to not be tested against a poisoned document long enough to notice.
+  This bug remains open and unexplained at the xDD end; `xdd_hang_urls.txt` (untracked
+  operational data, not committed, same as the sample-run CSVs/logs) has all 19
+  confirmed-reproducible examples. **Reported
+  upstream (2026-10-19):** the user submitted this list to xDD's primary maintainer --
+  no response/fix confirmed yet, so the `hard_timeout` backstop below remains load-bearing
+  until/unless that changes.
+  Independently, this investigation also exposed a real gap worth keeping fixed regardless of
+  the above: a raw `HTTP::Tiny->new(timeout => 10)->get(...)` against a hanging URL, with no
+  retry/backoff logic at all, still hadn't returned after 30 real wall-clock seconds --
+  `HTTP::Tiny`'s own `timeout` option is NOT a reliable backstop against every real hang (this
+  looks like the kind of gap where the underlying socket read genuinely never times out, as
+  opposed to a slow-but-nonzero trickle, which `timeout` would catch). Fixed by adding a
+  second, independent deadline, which -- now that the comma-encoding theory has been
+  retracted -- turns out to be the ONLY real fix in place for this bug, not defense-in-depth
+  for some hypothetical future server: `_call_transport` wraps each transport call in a real
+  `alarm()` (`hard_timeout`, default 65s -- a few seconds past HTTP::Tiny's own 60s),
+  converting a timeout into a synthetic `{status=>599}` so it flows through the EXISTING
+  retry/backoff logic exactly like any other transport failure. Verified live end to end
+  against real hanging URLs, both on 2026-10-06 and again on 2026-10-19 after the full
+  sample runs: `get_json` reliably dies with "giving up ... HTTP 599" after a bounded,
+  predictable time instead of hanging, every time it's been tested. Since `fetch_doi_hits`
+  already doesn't die on a failed xDD call (by design -- the DOI check is a shortcut, never
+  the only chance to confirm a name), a failure here still correctly falls through to the
+  ordinary pipeline rather than stalling the whole run -- confirmed live across both the
+  2026-10-07/08 and 2026-10-11/12 full sample runs, which between them hit this bug 19 times
+  and recovered cleanly every single time.
 - `StratSources` — `s2_search` (phrase-quoted title/abstract search) and `xdd_snippets`
   (full-text), both returning normalized hits `{source,title,text,authors,venue,year,doi,url}`.
   The Semantic Scholar key is read from env `S2_API_KEY`; never hardcode or commit it.
@@ -184,13 +198,17 @@ Modules in `lib/`, each with a test in `t/`, all runnable with no network:
   results to specific papers -- Semantic Scholar has no equivalent, so `s2_search` has no
   such option. Added for the DOI preliminary check (see `StratStep1::fetch_doi_hits` and
   `StratPipeline`'s doi-check below), not used by the ordinary term ladder.
-  **`xdd_snippets` joins every word with commas, never spaces (2026-10-06 user finding):**
-  the base term and every `extra_terms` entry are split apart and rejoined with `,` before
-  being sent -- this is the real fix for the xDD hang described under `StratHTTP` above (a
-  `doi` param combined with a space/`+`-separated multi-word `term` makes xDD's server hang
-  forever; comma-separating avoids it, with or without `doi` present, confirmed live).
-  `s2_search` is unaffected -- this is an xDD-specific quirk, and its own `extra_terms`
-  joining (plain spaces, appended outside the phrase-quoted name) is untouched.
+  **`xdd_snippets` joins every word with commas, never spaces (2026-10-06 user finding;
+  demoted from "the fix" to "harmless, but not sufficient" on 2026-10-19 -- see the real
+  story under `StratHTTP` above):** the base term and every `extra_terms` entry are split
+  apart and rejoined with `,` before being sent. Originally believed to be the real fix for
+  the xDD hang; a full re-test of every historical hang URL on 2026-10-19 showed the comma
+  form still hangs for a document-specific reason unrelated to encoding, so this no longer
+  does the load-bearing work it was thought to -- kept anyway since it's harmless and was
+  never shown to make anything worse, but `StratHTTP`'s `hard_timeout` is the thing actually
+  protecting the pipeline from this bug. `s2_search` is unaffected -- this is an xDD-specific
+  quirk either way, and its own `extra_terms` joining (plain spaces, appended outside the
+  phrase-quoted name) is untouched.
 - `t/fixtures/xdd_*.json` are real captures. `s2_search.json` is hand-written from the
   documented shape (unauthenticated capture got HTTP 429); replace with a real capture.
 - `StratIntervalDB` — the interval-age lookup (Section 11 Q3), backed by MariaDB's
