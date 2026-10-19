@@ -56,6 +56,12 @@ sub new {
                cache_creation_input_tokens => 0, cache_read_input_tokens => 0 },
     %o,
   }, $class;
+  # Strip any trailing slash(es) from a user-supplied base_url (e.g.
+  # --api-url given as "https://host/" rather than "https://host") --
+  # chat() below builds "$base_url/v1/messages" unconditionally, so a
+  # trailing slash produces a double-slash URL that 404s on at least one
+  # real proxy (caught live 2026-10-19 against a LiteLLM-fronted model).
+  $self->{base_url} =~ s{/+$}{};
   return $self;
 }
 

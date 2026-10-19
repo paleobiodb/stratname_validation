@@ -27,6 +27,11 @@ sub new {
     tools           => {},  # name => coderef($args_hashref) -> result hashref
     %o,
   }, $class;
+  # Strip any trailing slash(es) from a user-supplied base_url -- chat()
+  # below builds "$base_url/api/chat" unconditionally, so a trailing slash
+  # produces a double-slash URL that can 404 on some servers/proxies (see
+  # the identical fix in StratClaude.pm, caught live 2026-10-19).
+  $self->{base_url} =~ s{/+$}{};
   return $self;
 }
 
