@@ -269,7 +269,7 @@ while ($i < @rows) {
   }
 
   my $raw = run_group(\@group, %shared);
-  my $finalized = reconcile_group($raw);
+  my $finalized = reconcile_group($raw, suffix_classes => $shared{suffix_classes});
   if ($retry_mode) {
     close $writer->{fh};                    # flush before we reopen the same path to purge
     purge_group($out, $stratc_no);

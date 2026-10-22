@@ -92,16 +92,30 @@ my %base_row = (stratn_no => 1, rank => 'Fm', cc => 'FR', early_age => 90, late_
   is($r->{target}, 'Fixed Bar');
 }
 
-# (e2) root-plus-rocktype: a bare CONFIRMED sibling plus this name being that
-# root with a trailing generic rock-type word -> valid, not misspelling, no
-# search/LLM call at all (2026-10-06 user decision; real example: concept
-# 16685, "Roblin" / "Roblin Beds" / "Roblin Schichten").
+# (e1b) Step 2 confirms a translation, not a misspelling -- raw_status
+# 'additional_name' (2026-10-22 user decision), carrying the same
+# target/citation shape as (e) above.
+{
+  my $o = ollama_with(candidates_resp({ spelling => 'Kupferschiefer', category => 'translation', rationale => 'x' }),
+                       content_resp(), judgment_resp());
+  my $r = process_name(%base_row, name => 'Copper Shale', ollama => $o, siblings => [],
+    hits_for => sub { $_[0] eq 'Kupferschiefer Formation' ? ({ source => 's2', title => 'x', venue => 'v', year => 2020 }) : () });
+  is($r->{raw_status}, 'additional_name');
+  is($r->{target}, 'Kupferschiefer');
+}
+
+# (e2) rocktype-variant: a bare CONFIRMED sibling plus this name being that
+# root with a trailing generic rock-type word -> additional_name, not
+# misspelling, no search/LLM call at all (2026-10-22 user decision,
+# superseding the narrower 2026-10-06 "valid, nothing to correct" verdict
+# for this exact bare-vs-decorated shape; real example: concept 16685,
+# "Roblin" / "Roblin Beds" / "Roblin Schichten").
 {
   my $o = StratOllama->new(transport => sub { die "should never be called\n" });
   my $r = process_name(%base_row, name => 'Foo Bar', ollama => $o,
     siblings => [{ name => 'Foo', confirmed => 1 }], suffix_classes => [['Bar']],
     hits_for => sub { () });   # Step 1's own search comes up empty, falls through to Step 2
-  is($r->{raw_status}, 'valid', 'root-plus-rocktype via a confirmed sibling needs no LLM call at all');
+  is($r->{raw_status}, 'additional_name', 'rocktype-variant via a confirmed sibling needs no LLM call at all');
 }
 
 # (f) positional-modifier name, already a known exception -> valid, no search/LLM

@@ -8,12 +8,15 @@ package StratStep2;
 # same real-world unit, not just attested somewhere.
 #
 # Candidate sources, cheapest/most-trusted first:
-#   -1. Root-plus-rock-type check: a CONFIRMED sibling that's this name with
-#       (or without) one trailing generic rock-type/unit word -- instant
-#       VALID (not Misspelling: there's nothing to correct), no search at
-#       all (2026-10-06 user decision).
-#   0. Suffix fast path: a CONFIRMED sibling differing by exactly one known
-#      suffix -- instant Misspelling, no search at all (Section 2/11 Q13).
+#   -1. Rock-type/adjectival-variant fast path: a CONFIRMED sibling that's
+#       this name with a different or missing trailing rock-type/generic
+#       word (is_rocktype_variant), or its own grammatical adjectival/
+#       genitive form (is_adjectival_variant) -- instant ADDITIONAL NAME
+#       (not Misspelling: the given name isn't wrong, it's a different
+#       legitimate name for the same unit), no search at all (2026-10-22
+#       user decision; this case was Valid with nothing to correct under a
+#       narrower 2026-10-06 decision, now superseded -- see
+#       is_rocktype_variant's own doc comment in the code below).
 #   1. Every concept-group sibling's literal spelling, tried as a full
 #      search-and-verify candidate (Section 2: "a stronger and cheaper source of
 #      candidates than anything the LLM would invent").
@@ -23,61 +26,30 @@ package StratStep2;
 #      those two mechanical sources don't cover.
 use strict; use warnings;
 use JSON::PP;
+use Text::Levenshtein::Damerau qw(edistance);
 use StratLang;
 use StratRank qw(search_name);
 use StratStep1 qw(verify_step1);
 use StratSearch qw(hits_for_candidate);
 use Exporter 'import';
-our @EXPORT_OK = qw(suffix_fastpath_misspelling deterministic_candidates
-                     generate_llm_candidates verify_step2);
+our @EXPORT_OK = qw(is_root_plus_rocktype is_adjectival_variant
+                     is_rocktype_variant deterministic_candidates generate_llm_candidates verify_step2);
 
-# suffix_fastpath_misspelling($name, $sibling_name, \@suffix_classes) -> the
-# sibling's spelling if $name and $sibling_name differ by exactly one suffix
-# drawn from the same equivalence class in @suffix_classes (each class an
-# arrayref of interchangeable trailing words/phrases, e.g.
-# ['Limestone','Formation','Fm']), OR by the adjectival "-an"/"-ian" ending
-# checked by `_adjectival_suffix_match` below (unconditional, independent of
-# @suffix_classes), else undef. The suffix_classes list is optional and likely
-# incomplete (Section 2 / 11 Q13) -- it's purely a fast-path shortcut; a pair
-# whose suffixes aren't listed together simply falls through to the full
-# sibling search-and-verify path, which doesn't depend on this list at all, so
-# an incomplete list only costs speed on the margin, never correctness.
-sub suffix_fastpath_misspelling {
-  my ($name, $sibling_name, $classes) = @_;
-  return undef unless defined $name && defined $sibling_name;
-  return $sibling_name if _adjectival_suffix_match($name, $sibling_name);
-  return undef unless $classes && @$classes;
-  for my $class (@$classes) {
-    for my $suf1 (@$class) {
-      my $stem1 = _strip_suffix($name, $suf1);
-      next unless defined $stem1;
-      for my $suf2 (@$class) {
-        next if lc($suf1) eq lc($suf2);
-        my $stem2 = _strip_suffix($sibling_name, $suf2);
-        next unless defined $stem2 && lc($stem1) eq lc($stem2);
-        return $sibling_name;
-      }
-    }
-  }
-  return undef;
-}
-
-# _is_root_plus_rocktype($name, $root, \@suffix_classes) -> true if $name is
+# is_root_plus_rocktype($name, $root, \@suffix_classes) -> true if $name is
 # exactly $root plus one trailing generic rock-type/unit word from
 # @suffix_classes (e.g. "Roblin" + "Beds" -> "Roblin Beds", or the German
 # equivalent "Roblin" + "Schichten" -> "Roblin Schichten" -- suffix_classes
 # already pools each language's generic/lithology words, Section 11 Q13), or
-# vice versa ($root carries the word and $name is the bare stem). 2026-10-06
-# user decision, from a real example (concept 16685: "Roblin" confirmed
-# Valid via real search, siblings "Roblin Beds" and "Roblin Schichten" (its
-# German translation) were landing as Misspelling via the full
-# sibling-search path): "if the root name is valid, then any name composed
-# of the root plus rock-type words is also valid" -- this is NOT a
-# correction (there's no "wrong" spelling to fix), just the same name
-# optionally decorated with a descriptor word, so it's Valid, not
-# Misspelling. Deliberately only ONE trailing word (no recursive multi-word
-# stacking, e.g. "Foo Clay Formation") -- not asked for.
-sub _is_root_plus_rocktype {
+# vice versa ($root carries the word and $name is the bare stem). Originally
+# a 2026-10-06 decision that this case was Valid with nothing to correct;
+# **that verdict is superseded by the broader 2026-10-22 is_rocktype_variant
+# check below**, which now classifies this same bare-vs-decorated
+# relationship as Additional name instead (see its own doc comment) --
+# `is_root_plus_rocktype` itself is kept as a tested, reusable building
+# block (and is_rocktype_variant's own bare-vs-decorated case is literally
+# this function), just no longer called directly for a 'valid' verdict at
+# any of its three former call sites in verify_step2/StratGroupReconcile.
+sub is_root_plus_rocktype {
   my ($name, $root, $classes) = @_;
   return 0 unless defined $name && defined $root && $classes && @$classes;
   for my $class (@$classes) {
@@ -91,33 +63,96 @@ sub _is_root_plus_rocktype {
   return 0;
 }
 
-# Adjectival "-an"/"-ian" suffix variant check (2026-09-29 user decision):
-# "Aachen"/"Aachenian" -- a name differing from a sibling ONLY by a trailing
-# "-an" or "-ian" grammatical ending, attached directly to the stem (unlike
-# the whole-WORD suffix_classes list above, which needs a preceding space --
-# see `_strip_suffix`) -- is the same underlying unit under two spellings; if
-# one is confirmed, the other is too, rather than being spent on a real search
-# candidate by candidate. Deliberately just this literal concatenation check
-# (no "Italy"/"Italian"-style stem mutation, e.g. a dropped trailing letter)
-# -- only what was actually asked for.
-sub _adjectival_suffix_match {
+# _strip_any_rocktype($str, \@suffix_classes) -> ($stem, $word): $word is the
+# first trailing generic/rock-type word (from any class/language) that
+# successfully strips via _strip_suffix, and $stem is what's left; if no
+# such word strips, returns ($str, undef) -- $str may already BE the bare
+# root, with nothing to strip at all.
+sub _strip_any_rocktype {
+  my ($str, $classes) = @_;
+  for my $class (@$classes) {
+    for my $word (@$class) {
+      my $stem = _strip_suffix($str, $word);
+      return ($stem, $word) if defined $stem;
+    }
+  }
+  return ($str, undef);
+}
+
+# is_rocktype_variant($name, $other, \@suffix_classes) -> true if $name and
+# $other share the same base/root once at most one trailing generic rock-
+# type/lithology word is independently stripped from EACH side, and that
+# reveals an actual rock-type difference between them: one side has no such
+# word at all while the other does (subsuming is_root_plus_rocktype's own
+# bare-vs-decorated case above), or both sides have one but it's a
+# DIFFERENT word. 2026-10-22 user decision, from real Germany sample data
+# (concept 9242: "Hangenberg Kalk" / sibling "Hangenberg Limestone" --
+# German "Kalk" vs. its English translation "limestone", both rock-type
+# words differing while the root "Hangenberg" stays the same; the SAME
+# concept group's third member "Hangenberg Shale" -- a different lithology
+# entirely, not even a translation -- is the same relationship too): "the
+# base name is the same but the rock type is different, or the original
+# name is missing a rock type and the searched name has one, or vice versa
+# -- that should be an additional name." This explicitly SUPERSEDES the
+# narrower 2026-10-06 root_plus_rocktype decision that the missing-vs-
+# present case alone was Valid with nothing to correct -- it's still true
+# that the base/root identity here is never in question (these are
+# PBDB-curated concept-group siblings, independently confirmed real units),
+# but the specific rock-type word IS a real, citable alternate name worth
+# stating, not simply nothing to correct.
+sub is_rocktype_variant {
+  my ($name, $other, $classes) = @_;
+  return 0 unless defined $name && defined $other && length $name && length $other;
+  return 0 if lc($name) eq lc($other);
+  return 0 unless $classes && @$classes;
+  my ($stem_a, $word_a) = _strip_any_rocktype($name, $classes);
+  my ($stem_b, $word_b) = _strip_any_rocktype($other, $classes);
+  return 0 unless lc($stem_a) eq lc($stem_b);
+  return 1 if defined($word_a) != defined($word_b);
+  return 1 if defined($word_a) && defined($word_b) && lc($word_a) ne lc($word_b);
+  return 0;
+}
+
+# is_adjectival_variant($name, $sibling_name) -> true if the two names differ
+# ONLY by a trailing grammatical adjectival/genitive ending attached directly
+# to the stem (unlike the whole-WORD suffix_classes list above, which needs a
+# preceding space -- see `_strip_suffix`): "-an"/"-ian" (2026-09-29 user
+# decision: "Aachen"/"Aachenian" -- if one is valid, the other is too) and
+# "-er" (2026-10-22 user decision, from two more real Germany sample rows:
+# #9084 "Göttelborner"/sibling "Göttelborn", #9873 "Honsel"/sibling
+# "Honseler" -- the same German/English place-name-to-adjective pattern,
+# just a different ending). This is NOT a spelling correction -- a bare place
+# name and its own adjectival form are both correct, legitimate ways to refer
+# to it, the same "different rendering, not an error" relationship
+# "translation" candidates capture for the LLM-candidate path (see
+# verify_step2 below) -- a sibling match found this way gets the
+# 'additional_name' status, not 'misspelling'. Deliberately just this literal
+# concatenation check (no "Italy"/"Italian"-style stem mutation, e.g. a
+# dropped trailing letter) -- only what was actually asked for.
+sub is_adjectival_variant {
   my ($name, $sibling_name) = @_;
   return 0 unless defined $name && defined $sibling_name && length $name && length $sibling_name;
-  for my $suf (qw(ian an)) {
+  for my $suf (qw(ian an er)) {
     return 1 if lc($sibling_name) eq lc($name) . $suf;
     return 1 if lc($name) eq lc($sibling_name) . $suf;
   }
   return 0;
 }
 
-# Strips $suffix from the end of $str (case-insensitive) if it's there as its
-# own trailing word(s) -- not just a substring -- and returns the trimmed stem;
-# undef if $suffix isn't a whole trailing word there.
+# Strips $suffix from the end of $str (case-insensitive, diacritic-folded --
+# StratLang's suffix_classes() lexicon entries are plain ASCII, e.g.
+# "banderschiefer", but the real data spells the German word with an umlaut,
+# "Bänderschiefer"; caught live, 2026-10-20, in the same real Germany sample
+# run as the root_plus_rocktype fixes above: "Adorf Bänderschiefer" wasn't
+# recognized as root-plus-rocktype against sibling "Adorf" at all, for
+# exactly this reason) if it's there as its own trailing word(s) -- not just
+# a substring -- and returns the trimmed stem; undef if $suffix isn't a
+# whole trailing word there.
 sub _strip_suffix {
   my ($str, $suffix) = @_;
   return undef unless length($str) > length($suffix);
   my $tail = substr($str, -length($suffix));
-  return undef unless lc($tail) eq lc($suffix);
+  return undef unless StratLang::fold($tail) eq StratLang::fold($suffix);
   my $stem = substr($str, 0, length($str) - length($suffix));
   return undef unless $stem =~ /\s$/;
   $stem =~ s/\s+$//;
@@ -153,7 +188,7 @@ my $CANDIDATES_SCHEMA = {
         type       => 'object',
         properties => {
           spelling  => { type => 'string' },
-          category  => { type => 'string', enum => [qw(typo diacritic word_level)] },
+          category  => { type => 'string', enum => [qw(typo diacritic word_level translation)] },
           rationale => { type => 'string' },
         },
         required => [qw(spelling category rationale)],
@@ -166,19 +201,68 @@ my $CANDIDATES_SCHEMA = {
 sub _candidate_gen_prompt {
   my (%c) = @_;
   return
-    "A stratigraphic unit name did not turn up in a literature search and may be "
-  . "misspelled. Propose up to $c{max} plausible correction candidates, each "
-  . "falling into one of these categories: "
+    "A stratigraphic unit name did not turn up in a literature search. There are "
+  . "two fundamentally different reasons that can happen, and which one applies "
+  . "determines the category you propose a candidate under: (1) the given name "
+  . "is simply WRONG -- a typing error, a dropped/doubled/transposed letter, a "
+  . "missing or wrong accent, or an entirely incorrect word -- and needs an "
+  . "actual correction; or (2) the given name is NOT wrong at all, it's just a "
+  . "different, equally legitimate way of referring to the exact same unit: a "
+  . "different language, a different hyphenation/compounding convention for the "
+  . "same German-style compound word (\"Belemniten-Schichten\" vs. "
+  . "\"Belemnitenschichten\" -- same word, hyphenated or joined), an older or "
+  . "alternate spelling of a place name within the name (\"Coblenz\", the old "
+  . "French-derived spelling, vs. modern \"Koblenz\"), or a different "
+  . "grammatical construction of the same place name (\"Coblenz Schichten\" vs. "
+  . "the adjectival/genitive \"Koblenzer Schichten\"). Case (2) is a "
+  . "\"translation\" candidate (the term covers all of these, not just "
+  . "cross-language renderings); case (1) is \"typo\"/\"diacritic\"/\"word_level\" "
+  . "as described below. Propose up to $c{max} candidates across both cases -- "
+  . "most names genuinely have several plausible variants worth trying, so use "
+  . "as much of that budget as you can think of real candidates for, rather "
+  . "than stopping after just one. Every candidate you propose will be checked "
+  . "against real literature before it's ever accepted, and an implausible "
+  . "typo/diacritic/word_level guess is discarded automatically before that "
+  . "even happens (see below) -- so err on the side of listing more candidates, "
+  . "not fewer. Categories: "
   . "\"typo\" (a common typo -- a transposition, a dropped or doubled letter), "
   . "\"diacritic\" (a missing or wrong accent, for a non-English name), "
   . "\"word_level\" (a whole word looks wrong, e.g. a similar-sounding but "
-  . "incorrect place name). "
+  . "incorrect place name -- an actual ERROR, not just a different convention), "
+  . "\"translation\" (case (2) above: the given name isn't wrong, it's a "
+  . "DIFFERENT legitimate name/rendering/spelling for the same real unit -- "
+  . "propose the one you believe the literature actually uses, e.g. given "
+  . "\"Copper Shale\", propose \"Kupferschiefer\"). A \"translation\" candidate "
+  . "is NOT necessarily a literal word-for-word translation into "
+  . "$c{country_name}'s own language -- many units are conventionally known "
+  . "throughout the literature, even in other countries' own papers, by a "
+  . "name from whichever country or language first described them (so "
+  . "\"Kupferschiefer\", a German name, is still the right \"translation\" "
+  . "candidate for a Polish occurrence of the same unit, not a literal Polish "
+  . "translation of \"Copper Shale\"). If more than one real name comes to "
+  . "mind for the same unit (a literal local-language translation AND a "
+  . "different, more internationally conventional name, or both a hyphenation "
+  . "variant AND an archaic-spelling variant), propose more than one "
+  . "\"translation\" candidate rather than picking just one guess. "
   . "Name as given: \"$c{name}\"\n"
   . "Given country: $c{country_name}\n"
   . "Given rank: " . ($c{rank_full} // '(unknown)') . "\n\n"
-  . "Only propose candidates that are genuinely plausible corrections of THIS "
-  . "name -- not unrelated guesses. It's fine to propose none if nothing seems "
-  . "plausible. Respond with ONLY a JSON object: "
+  . "For \"typo\"/\"diacritic\"/\"word_level\" candidates: propose anything "
+  . "that's a genuinely plausible correction of an actual ERROR in THIS name's "
+  . "spelling -- changed by a letter, an accent, or at most one similar-sounding "
+  . "word, not a name built from unrelated words describing a DIFFERENT real "
+  . "unit that merely sounds geologically plausible for the same area/age "
+  . "(that's a different stratum, not a misspelling of this one) -- but don't "
+  . "let that caution stop you from proposing several such guesses at once; the "
+  . "plausibility check downstream, not you, is responsible for weeding out "
+  . "the ones that turn out too different. A \"translation\" candidate is "
+  . "exempt from that plausibility check regardless of how close or far it "
+  . "looks from \"$c{name}\" -- what matters for this category is whether it's "
+  . "a genuinely different, legitimate name for the SAME unit, not an edit "
+  . "distance; propose one whenever such an alternate name plausibly comes to "
+  . "mind, not only when you're certain. It's fine to propose none at all if "
+  . "truly nothing seems plausible in any category. Respond with ONLY a JSON "
+  . "object: "
   . '{"candidates":[{"spelling":...,"category":...,"rationale":...}, ...]}.';
 }
 
@@ -186,6 +270,64 @@ sub _candidate_gen_prompt {
 # separate constant per module rather than a shared import, since it's a
 # small, independently-tunable value, not shared state).
 our $MAX_LLM_ATTEMPTS = 3;
+
+# _plausible_misspelling($name, $candidate) -> true if $candidate is close
+# enough to $name's own spelling to even be a plausible correction -- a
+# length-scaled Damerau-Levenshtein distance, the same tolerance
+# StratStep1's own name-presence pre-filter uses (roughly a third of the
+# shorter string's length, capped at 4, 0 below 4 characters): "a name which
+# is that close should count" (2026-09-29), but anything looser than that is
+# a different word, not a typo. A deterministic backstop on top of the LLM
+# prompt's own instructions above, not a replacement for them -- models
+# aren't fully reliable at honoring "only propose a genuinely plausible
+# correction" (same class of unreliability as the homonym-judgment findings
+# elsewhere in this project). Caught live, 2026-10-20 (a real Germany sample
+# run): the LLM's own "word_level" candidate for "Dorp" was "Bergdorf", and
+# for "Feuerletten" was "Gipskeuper"/"Schilfsandstein" -- each a REAL,
+# independently search-confirmable stratigraphic unit (so verify_step2
+# accepted it as "the correction" once it confirmed), but none remotely
+# resembles the original spelling; these are evidence of a different real
+# unit, not a misspelling of this one. Checked before a candidate is even
+# searched (not just before it's accepted), so an implausible LLM guess
+# costs nothing beyond the one wasted generation call. Only applied to
+# LLM-generated candidates -- NOT concept-group siblings (PBDB-curated as
+# the same real unit regardless of how different their spellings look, by
+# design) or the deterministic generic-typo/positional-modifier sources
+# (already a curated, known-safe substitution, not a free-form guess). Also
+# NOT applied to the LLM's own "translation" category (2026-10-22 user
+# decision, see verify_step2 below): a genuine alternate name for the same
+# unit can look arbitrarily close OR arbitrarily far from the original --
+# cross-language renderings ("Copper Shale"/"Kupferschiefer") share no
+# characters, but so do legitimate same-language variants like a
+# hyphenation-convention difference ("Belemniten-Schichten"/
+# "Belemnitenschichten") or an archaic place-name spelling ("Coblenz
+# Schichten"/"Koblenzer Schichten", caught live 2026-10-22 reviewing #2017/
+# #4886 in the Germany sample: both orthographically CLOSE enough to pass
+# this gate anyway, yet still the "not actually wrong, just a different
+# legitimate rendering" relationship this category exists for, not a typo).
+# Edit distance says nothing about which relationship a candidate has, so
+# this gate simply never applies to "translation" at all, close or far.
+# Translation candidates get their own distinct 'additional_name' status
+# instead of 'misspelling' -- the original name isn't wrong, it's just not
+# the name/rendering the literature conventionally uses.
+sub _plausible_misspelling {
+  my ($name, $candidate) = @_;
+  # Same words, just reordered, is always plausible regardless of raw
+  # character edit distance -- a legitimate, recognized pattern for
+  # Romance-language names (StratLang's own word-order rule: "generic word
+  # + de/du/di + place name" vs. English's "place name + generic"), e.g.
+  # "Falun de Jeurs" / "Jeurs de Falun" (real France sample data) -- not two
+  # different places, just a different word order for the same name, even
+  # though swapping two whole words produces a large plain edit distance.
+  my @w1 = sort split ' ', lc $name;
+  my @w2 = sort split ' ', lc $candidate;
+  return 1 if @w1 > 1 && "@w1" eq "@w2";
+  my $len = length($name) < length($candidate) ? length($name) : length($candidate);
+  return 0 if $len < 4;
+  my $threshold = int(($len + 2) / 3);
+  $threshold = 4 if $threshold > 4;
+  return edistance(lc $name, lc $candidate) <= $threshold;
+}
 
 # generate_llm_candidates($ollama, name=>, country_name=>, rank_full=>,
 #   max_candidates => 5) -> list of { spelling, category, rationale }.
@@ -318,36 +460,98 @@ sub _try_candidate {
 #   suffix_classes => [ [...], ... ], max_llm_candidates => 5,
 #   hits_for => sub($candidate_name) -> list of hits  # override, mainly for tests
 # ) ->
-#   { status => 'valid', source => 'root_plus_rocktype', matched_sibling }
-#   | { status => 'misspelling', target, source, hit, age_suspect,
+#   { status => 'misspelling', target, source, hit, age_suspect,
+#     rank_stated_in_hit, rank_correction_candidate, citation, all_confirmed }
+#   | { status => 'additional_name', target, source, hit, age_suspect,
 #     rank_stated_in_hit, rank_correction_candidate, citation, all_confirmed }
 #   | { status => 'unresolved' }
-# `citation` is captured provisionally for every winning candidate regardless of
-# source (Section 2: "capture ... provisionally") -- whether it actually belongs
-# in the final output is Step 2b's call, made once the whole concept group's
-# status is known, not this step's.
+# 'additional_name' (2026-10-22 user decision) is the winning candidate's own
+# distinct status whenever its source is in %ADDITIONAL_NAME_SOURCE below --
+# the given name isn't wrong/misspelled, it's a real, different legitimate
+# name/rendering for the same unit (a different language, its own
+# grammatical adjectival/genitive form, or a different/missing rock-type
+# word), so it gets a different final classification (Additional name, not
+# Misspelling) even though the shape of the result (a target spelling +
+# citation) is identical. `citation` is captured provisionally for every
+# winning candidate regardless of source (Section 2: "capture ...
+# provisionally") -- whether it actually belongs in the final output is Step
+# 2b's call, made once the whole concept group's status is known, not this
+# step's.
+#
+# Sources that map to 'additional_name' rather than 'misspelling' (2026-10-22):
+# the LLM's own "translation" category; a sibling match reached via
+# is_adjectival_variant ('adjectival_variant'); and a sibling match reached
+# via is_rocktype_variant ('rocktype_variant', which also now covers the
+# bare-root-vs-root-plus-rocktype case this function itself used to return
+# as a bare 'valid'/'root_plus_rocktype' before 2026-10-22 -- see that
+# function's doc comment for why the verdict changed). All three are "a
+# different, legitimate name/rendering for the same unit", not "this
+# spelling is wrong".
+my %ADDITIONAL_NAME_SOURCE = (translation => 1, adjectival_variant => 1, rocktype_variant => 1);
+
 sub verify_step2 {
   my (%a) = @_;
   my @siblings = @{ $a{siblings} // [] };
   my %ctx = map { $_ => $a{$_} } qw(bottom top ollama tools db country_name country_terms rank_full rank_mode stratn_no);
   $ctx{hits_for} = $a{hits_for} // _default_hits_for(%a);
 
+  # Instant "additional name" fast path for an already-CONFIRMED sibling, no
+  # search at all: a rock-type-word difference (same base, a different or
+  # missing rock-type/generic word -- 2026-10-22 user decision, real example
+  # #9242 below) or a grammatical adjectival/genitive variant ("Honsel"/
+  # "Honseler") is never a spelling error, just two legitimate names for the
+  # same unit. (There used to also be a same-class suffix_classes-based
+  # fast path straight to 'misspelling' here -- removed 2026-10-22: every
+  # pair it could ever match is, by definition, a rock-type-word swap, so
+  # is_rocktype_variant below -- strictly more general, since it doesn't
+  # require both words come from the SAME per-language class -- now always
+  # catches it first and correctly reclassifies it as Additional name
+  # instead; keeping the old function around would have left it silently
+  # unreachable dead code.) A confirmed sibling matching NEITHER check here
+  # just falls through to the live sibling-search loop below, which applies
+  # the identical two checks again (plus the plain Misspelling fallback) --
+  # no coverage is lost, just the "no search at all" shortcut for whatever
+  # relationship (if any) a real search would still need to establish.
   for my $sib (@siblings) {
     next unless $sib->{confirmed};
-    if (_is_root_plus_rocktype($a{name}, $sib->{name}, $a{suffix_classes} // [])) {
-      return { status => 'valid', source => 'root_plus_rocktype', matched_sibling => $sib->{name} };
+    if (is_rocktype_variant($a{name}, $sib->{name}, $a{suffix_classes} // [])) {
+      return { status => 'additional_name', target => $sib->{name}, source => 'rocktype_variant',
+               matched_sibling => $sib->{name} };
     }
-    my $target = suffix_fastpath_misspelling($a{name}, $sib->{name}, $a{suffix_classes} // []);
-    return { status => 'misspelling', target => $target, source => 'suffix_fastpath',
-             matched_sibling => $sib->{name} } if defined $target;
+    if (is_adjectival_variant($a{name}, $sib->{name})) {
+      return { status => 'additional_name', target => $sib->{name}, source => 'adjectival_variant',
+               matched_sibling => $sib->{name} };
+    }
   }
 
   my @confirmed;
   for my $sib (@siblings) {
     next if lc($sib->{name}) eq lc($a{name});
     my $r = _try_candidate($sib->{name}, %ctx);
-    push @confirmed, { spelling => $sib->{name}, source => 'sibling', result => $r }
-      if $r->{status} eq 'valid';
+    next unless $r->{status} eq 'valid';
+    # Same rocktype-variant rule as the fast path above, but reached via a
+    # live search instead of the pipeline's own confirmed-so-far tracking --
+    # the fast path only fires for a sibling already marked `confirmed` at
+    # the time THIS row started, so a sibling reached later in the same
+    # group (and only now confirmed by this very call) was falling through
+    # here. Real example: #9242 "Hangenberg Kalk" confirmed against siblings
+    # "Hangenberg Limestone" (translation) and "Hangenberg Shale" (different
+    # lithology entirely) -- both the same rock-type-variant relationship.
+    if (is_rocktype_variant($a{name}, $sib->{name}, $a{suffix_classes} // [])) {
+      push @confirmed, { spelling => $sib->{name}, source => 'rocktype_variant', result => $r };
+      next;
+    }
+    # Same adjectival-variant rule as the fast path above, but reached via a
+    # live search instead of the pipeline's own confirmed-so-far tracking --
+    # see that branch's comment. Real example: #9084 "Göttelborner" confirmed
+    # against sibling "Göttelborn", reached here (not the fast path) because
+    # "Göttelborn" wasn't YET marked confirmed when "Göttelborner" started
+    # (it's processed later in the same group).
+    if (is_adjectival_variant($a{name}, $sib->{name})) {
+      push @confirmed, { spelling => $sib->{name}, source => 'adjectival_variant', result => $r };
+      next;
+    }
+    push @confirmed, { spelling => $sib->{name}, source => 'sibling', result => $r };
   }
 
   my %seen = (lc($a{name}) => 1);
@@ -367,6 +571,13 @@ sub verify_step2 {
       rank_full => $a{rank_full}, max_candidates => $a{max_llm_candidates} // 5);
     for my $c (@llm) {
       next if $seen{ lc $c->{spelling} }++;
+      # Deterministic plausibility backstop (see _plausible_misspelling
+      # above) -- NOT applied to siblings/deterministic candidates above,
+      # only here, since this is the one free-form, LLM-invented source --
+      # and not to "translation" candidates either (see that function's
+      # doc comment: a real translation is expected to look nothing like
+      # the original, so this gate would wrongly reject every one).
+      next unless $c->{category} eq 'translation' || _plausible_misspelling($a{name}, $c->{spelling});
       my $r = _try_candidate($c->{spelling}, %ctx);
       push @confirmed, { spelling => $c->{spelling}, source => $c->{category}, result => $r }
         if $r->{status} eq 'valid';
@@ -380,7 +591,7 @@ sub verify_step2 {
                  name => $a{name}, rank_full => $a{rank_full}, bottom => $a{bottom}, top => $a{top});
 
   return {
-    status                    => 'misspelling',
+    status                    => ($ADDITIONAL_NAME_SOURCE{ $winner->{source} } ? 'additional_name' : 'misspelling'),
     target                    => $winner->{spelling},
     source                    => $winner->{source},
     hit                       => $winner->{result}{hit},

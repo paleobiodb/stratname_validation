@@ -18,6 +18,16 @@ package StratGroupReconcile;
 #      found a *different* spelling) -> Misspelling, always documented with the
 #      correct spelling (`final_corrected_name`, 2026-10-09 user decision -- see
 #      below).
+#   4b. raw_status 'additional_name' (2026-10-22 user decision: Step 2 confirmed
+#      a real, different legitimate name for this unit, not a misspelling of
+#      it -- a cross-language TRANSLATION, a grammatical adjectival/genitive
+#      place-name variant, or a different/missing rock-type word; see
+#      StratStep2::verify_step2's %ADDITIONAL_NAME_SOURCE) -> Additional name,
+#      documented the same way as Misspelling (`final_corrected_name` holds
+#      the discovered name). The SAME three relationships are also checked
+#      directly against concept-group siblings in the Step 2b rescue below
+#      (`is_adjectival_variant`/`is_rocktype_variant`), since a sibling match
+#      never goes through Step 2's own candidate categories at all.
 #   5. raw_status 'unresolved' -> Step 2b's main rescue: if ANY name in the group
 #      is finally Valid, this one is a Misspelling of it, the correct spelling
 #      being that sibling's own name. Otherwise Step 2c: if this name has a
@@ -51,6 +61,8 @@ package StratGroupReconcile;
 # whenever the underlying raw result actually carries a `hit`, regardless of
 # whether this is the own-search or sibling-rescue case.
 use strict; use warnings;
+use StratLang ();
+use StratStep2 qw(is_rocktype_variant is_adjectival_variant);
 use Exporter 'import';
 our @EXPORT_OK = qw(reconcile_group);
 
@@ -88,14 +100,22 @@ sub _closest_by_name {
   return $sorted[0];
 }
 
-# reconcile_group(\@raw) -> \@raw, each element augmented with:
-#   final_classification => 'Valid'|'Misspelling'|'Invalid rank'|'Wrong country'|
-#                            'Not found'|'pipeline_error'
+# reconcile_group(\@raw, suffix_classes => [...]) -> \@raw, each element
+# augmented with:
+#   final_classification => 'Valid'|'Misspelling'|'Additional name'|
+#                            'Invalid rank'|'Wrong country'|'Not found'|
+#                            'pipeline_error'
 #   final_corrected_name, final_corrected_rank, final_bibliographic_reference,
 #   final_wrong_country, final_matched_sibling (informational)
-# populated only where the classification calls for them.
+# populated only where the classification calls for them. `suffix_classes`
+# defaults to StratLang's own full list (StratStep2's $a{suffix_classes}//[]
+# default is deliberately different -- a caller there may want the fast path
+# OFF entirely by passing [] -- but this is a correctness check, not a speed
+# shortcut, so it should never silently go missing just because a caller
+# forgot to pass it through).
 sub reconcile_group {
-  my ($raw) = @_;
+  my ($raw, %o) = @_;
+  my $suffix_classes = $o{suffix_classes} // StratLang::suffix_classes();
 
   my @valid_siblings = grep { $_->{raw_status} eq 'valid' } @$raw;
 
@@ -118,8 +138,8 @@ sub reconcile_group {
       $r->{final_classification} = 'pipeline_error';
       next;
     }
-    if ($status eq 'misspelling') {
-      $r->{final_classification} = 'Misspelling';
+    if ($status eq 'misspelling' || $status eq 'additional_name') {
+      $r->{final_classification} = $status eq 'additional_name' ? 'Additional name' : 'Misspelling';
       $r->{final_corrected_name} = $r->{target};
       $r->{final_bibliographic_reference} = $r->{citation} if $r->{citation};
       next;
@@ -132,6 +152,49 @@ sub reconcile_group {
     my $norm_name = _norm($r->{name});
     my @diff_name_valid = grep { _norm($_->{name}) ne $norm_name } @valid_siblings;
     if (@diff_name_valid) {
+      # Same rocktype-variant rule StratStep2 applies on its own live-search
+      # path (2026-10-22 user decision, real example #9242 "Hangenberg Kalk"/
+      # sibling "Hangenberg Limestone"/sibling "Hangenberg Shale" -- same
+      # base name, different or missing rock-type word -- "that should be an
+      # additional name", superseding the narrower 2026-10-06
+      # root_plus_rocktype-is-Valid verdict for the missing-vs-present case
+      # alone). Checked here too because this branch can be reached for a
+      # row Step 2 itself couldn't re-confirm live (e.g. a transient search
+      # miss) even though a group sibling in this exact rock-type
+      # relationship was independently confirmed by ITS OWN row -- the plain
+      # edit-distance match just below has no idea a rock-type word is
+      # different in kind from a real misspelling.
+      my ($rocktype_sib) = grep { is_rocktype_variant($r->{name}, $_->{name}, $suffix_classes) } @diff_name_valid;
+      if ($rocktype_sib) {
+        # Citation IS shown here (unlike the old root_plus_rocktype verdict's
+        # "nothing to correct" convention): Additional name states a real
+        # discovered name, the same as the ordinary Misspelling rescue right
+        # below it -- that sibling's own hit is this row's real evidence.
+        $r->{final_classification}  = 'Additional name';
+        $r->{final_corrected_name}  = $rocktype_sib->{name};
+        $r->{final_matched_sibling} = $rocktype_sib->{name};
+        $r->{final_bibliographic_reference} = $rocktype_sib->{hit} if $rocktype_sib->{hit};
+        next;
+      }
+      # Adjectival-variant rule StratStep2 applies on its own live-search path
+      # (2026-10-22 user decision, real examples #9084/#9873): a bare place
+      # name and its own adjectival/genitive form ("Honsel"/"Honseler") are
+      # both legitimate names for the same place, not a spelling error --
+      # #9873 reaches here specifically because ITS OWN search never
+      # confirmed either form, so the group-rescue fallback (not StratStep2's
+      # own sibling loop) is what picks the closest match; checked before the
+      # plain edit-distance pick below for the same reason as rocktype_sib
+      # above, with the same citation treatment -- a discovered name is
+      # stated and cited, same as the ordinary Misspelling rescue right
+      # below it, that sibling's own hit being this row's real evidence.
+      my ($adj_sib) = grep { is_adjectival_variant($r->{name}, $_->{name}) } @diff_name_valid;
+      if ($adj_sib) {
+        $r->{final_classification}  = 'Additional name';
+        $r->{final_corrected_name}  = $adj_sib->{name};
+        $r->{final_matched_sibling} = $adj_sib->{name};
+        $r->{final_bibliographic_reference} = $adj_sib->{hit} if $adj_sib->{hit};
+        next;
+      }
       my $matched = _closest_by_name($r->{name}, \@diff_name_valid);
       $r->{final_classification}  = 'Misspelling';
       $r->{final_corrected_name}  = $matched->{name};

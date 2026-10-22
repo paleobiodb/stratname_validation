@@ -82,6 +82,20 @@ sub cls { my ($raw) = @_; my %by; $by{$_->{stratn_no}} = $_->{final_classificati
   is($raw->[0]{final_bibliographic_reference}{title}, 'from step2');
 }
 
+# Additional name (own Step 2 search confirmed a translation of this name,
+# not a misspelling of it, 2026-10-22 user decision): documented the same
+# way Misspelling is -- the discovered name is always stated, with its
+# citation -- but under its own distinct classification label.
+{
+  my $raw = reconcile_group([
+    { stratn_no => 1, name => 'Copper Shale', rank => 'Fm', raw_status => 'additional_name',
+      target => 'Kupferschiefer', citation => { title => 'from step2 translation' } },
+  ]);
+  is($raw->[0]{final_classification}, 'Additional name');
+  is($raw->[0]{final_corrected_name}, 'Kupferschiefer');
+  is($raw->[0]{final_bibliographic_reference}{title}, 'from step2 translation');
+}
+
 # unresolved, rescued by a Valid sibling's SPELLING (Step 2b main rule) --
 # the correct spelling is always stated (2026-10-09), even though it's just
 # that sibling's own name within the same concept group; its citation is
@@ -90,12 +104,54 @@ sub cls { my ($raw) = @_; my %by; $by{$_->{stratn_no}} = $_->{final_classificati
   my $raw = reconcile_group([
     { stratn_no => 1, name => 'Upper Visby', rank => 'Fm', raw_status => 'valid',
       hit => { title => 'Visby hit' } },
-    { stratn_no => 2, name => 'Upper Visby Beds', rank => 'Fm', raw_status => 'unresolved' },
+    { stratn_no => 2, name => 'Upper Visbey', rank => 'Fm', raw_status => 'unresolved' },
   ]);
   is($raw->[1]{final_classification}, 'Misspelling');
   is($raw->[1]{final_matched_sibling}, 'Upper Visby');
   is($raw->[1]{final_corrected_name}, 'Upper Visby', 'correction always stated, even from a sibling in the same group');
   is($raw->[1]{final_bibliographic_reference}{title}, 'Visby hit', "cites the matched sibling's own hit");
+}
+
+# unresolved, rescued by a Valid sibling that's an ADJECTIVAL/GENITIVE
+# VARIANT of this name ("Honsel"/"Honseler") -- this is NOT a misspelling
+# (2026-10-22 user decision, real example #9873: own search never
+# confirmed either form, so this group-rescue fallback -- not StratStep2's
+# own live sibling search -- is what picks the match), it's Additional
+# name, same citation convention as the ordinary Misspelling rescue above.
+{
+  my $raw = reconcile_group([
+    { stratn_no => 1, name => 'Honseler', rank => 'Fm', raw_status => 'valid',
+      hit => { title => 'Honseler hit' } },
+    { stratn_no => 2, name => 'Honsel', rank => 'Fm', raw_status => 'unresolved' },
+  ]);
+  is($raw->[1]{final_classification}, 'Additional name', 'adjectival variant rescue -> Additional name, not Misspelling');
+  is($raw->[1]{final_matched_sibling}, 'Honseler');
+  is($raw->[1]{final_corrected_name}, 'Honseler');
+  is($raw->[1]{final_bibliographic_reference}{title}, 'Honseler hit', "cites the matched sibling's own hit");
+}
+
+# unresolved, rescued by a Valid sibling that's the same name plus a
+# trailing rock-type word -- this is NOT a misspelling (Section 2/11 Q13
+# extension), it's Additional name (2026-10-22 user decision, superseding
+# the narrower 2026-10-06 "Valid, nothing to correct" verdict for this exact
+# bare-vs-decorated shape -- real example #9242 "Hangenberg Kalk"/sibling
+# "Hangenberg Limestone"/sibling "Hangenberg Shale"). Caught live,
+# 2026-10-20: a real Germany sample run had "Adorf Bänderschiefer"
+# (unresolved, confirmed sibling "Adorf" reached LATER in the same group)
+# and "Dasberg Sandstone" (same shape vs. sibling "Dasberg") both wrongly
+# landing here as Misspelling via plain edit distance, which has no idea a
+# rock-type word is different in kind from a real misspelling.
+{
+  my $raw = reconcile_group([
+    { stratn_no => 1, name => 'Adorf', rank => 'Fm', raw_status => 'valid',
+      hit => { title => 'Adorf hit' } },
+    { stratn_no => 2, name => 'Adorf Shale', rank => 'Fm', raw_status => 'unresolved' },
+  ]);
+  is($raw->[1]{final_classification}, 'Additional name', 'root + trailing rock-type word vs. a confirmed bare sibling -> Additional name');
+  is($raw->[1]{final_matched_sibling}, 'Adorf');
+  is($raw->[1]{final_corrected_name}, 'Adorf', 'discovered name always stated, same as the ordinary Misspelling rescue');
+  is($raw->[1]{final_bibliographic_reference}{title}, 'Adorf hit',
+    "cites the matched sibling's own hit, unlike the superseded no-citation root_plus_rocktype verdict");
 }
 
 # unresolved, multiple Valid siblings -> closest by spelling picked (informational)

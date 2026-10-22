@@ -6,7 +6,7 @@ use JSON::PP;
 use StratIntervalDB;
 use StratAgeTool;
 use StratOllama;
-use StratStep2 qw(suffix_fastpath_misspelling deterministic_candidates
+use StratStep2 qw(is_rocktype_variant is_adjectival_variant deterministic_candidates
                    generate_llm_candidates verify_step2);
 
 my $db = StratIntervalDB->new(rows => [
@@ -43,29 +43,37 @@ my %base_ctx = (name => 'Foo Formation', cc => 'FR', bottom => 90, top => 60,
                 country_name => 'France', country_terms => ['France'], rank_full => 'Formation',
                 db => $db, tools => $tools);
 
-# --- suffix_fastpath_misspelling -------------------------------------------
+# --- is_rocktype_variant ----------------------------------------------------
+# (2026-10-22 user decision, real example #9242 "Hangenberg Kalk"/"Hangenberg
+# Limestone"/"Hangenberg Shale": same base name, missing or different
+# rock-type/generic word -> Additional name, not Misspelling and not Valid
+# -- supersedes the narrower 2026-10-06 root_plus_rocktype-is-Valid verdict,
+# see is_root_plus_rocktype's own doc comment above.)
 {
   my @classes = (['Limestone', 'Formation', 'Fm'], ['Bed', 'Beds']);
-  is(suffix_fastpath_misspelling('Foo Limestone', 'Foo Formation', \@classes), 'Foo Formation',
-    'same class, different suffix -> fast path');
-  is(suffix_fastpath_misspelling('Foo Sandstone', 'Foo Formation', \@classes), undef, 'not in any class');
-  is(suffix_fastpath_misspelling('Foo Formation', 'Foo Formation', \@classes), undef, 'identical suffix -> no fast path');
-  is(suffix_fastpath_misspelling('Foo Limestone', 'Bar Formation', \@classes), undef, 'stems differ');
-  is(suffix_fastpath_misspelling('Foo Limestone', 'Foo Formation', []), undef, 'empty class list -> never fires');
+  ok(is_rocktype_variant('Foo Limestone', 'Foo Formation', \@classes),
+    'same stem, different word in the same class -> rocktype variant');
+  ok(is_rocktype_variant('Foo', 'Foo Formation', \@classes),
+    'bare root vs. decorated -> also a rocktype variant (subsumes is_root_plus_rocktype)');
+  ok(is_rocktype_variant('Foo Formation', 'Foo', \@classes), 'symmetric for the reversed bare case');
+  ok(!is_rocktype_variant('Foo Sandstone', 'Foo Formation', \@classes), 'not in any class -> no match');
+  ok(!is_rocktype_variant('Foo Formation', 'Foo Formation', \@classes), 'identical names -> no match');
+  ok(!is_rocktype_variant('Foo Limestone', 'Bar Formation', \@classes), 'stems differ -> no match');
+  ok(!is_rocktype_variant('Foo Limestone', 'Foo Formation', []), 'empty class list -> never fires');
 }
 
-# --- suffix_fastpath_misspelling: adjectival -an/-ian variant --------------
+# --- is_adjectival_variant ("-an"/"-ian"/"-er") -----------------------------
 {
-  is(suffix_fastpath_misspelling('Aachen', 'Aachenian', []), 'Aachenian',
-    'stem + "ian" -> fast path, even with no suffix_classes at all');
-  is(suffix_fastpath_misspelling('Aachenian', 'Aachen', undef), 'Aachen',
-    'symmetric: the longer form on the left also matches, undef classes tolerated too');
-  is(suffix_fastpath_misspelling('Iran', 'Iranian', []), 'Iranian', 'stem + "an" -> fast path');
-  is(suffix_fastpath_misspelling('Iranian', 'Iran', []), 'Iran', 'symmetric for "-an" too');
-  is(suffix_fastpath_misspelling('Aachen', 'Aachen', []), undef, 'identical name -> no fast path');
-  is(suffix_fastpath_misspelling('Aachen', 'Berlin', []), undef, 'unrelated names -> no fast path');
-  is(suffix_fastpath_misspelling('Aachen', 'Aachenite', []), undef,
-    'a different trailing suffix ("-ite") does not fast-path');
+  ok(is_adjectival_variant('Aachen', 'Aachenian'), 'stem + "ian" -> adjectival variant');
+  ok(is_adjectival_variant('Aachenian', 'Aachen'), 'symmetric: the longer form on the left also matches');
+  ok(is_adjectival_variant('Iran', 'Iranian'), 'stem + "an" -> adjectival variant');
+  ok(is_adjectival_variant('Iranian', 'Iran'), 'symmetric for "-an" too');
+  ok(is_adjectival_variant('Honsel', 'Honseler'),
+    'stem + "er" -> adjectival variant (2026-10-22, real example #9873)');
+  ok(is_adjectival_variant('Honseler', 'Honsel'), 'symmetric for "-er" too');
+  ok(!is_adjectival_variant('Aachen', 'Aachen'), 'identical name -> no match');
+  ok(!is_adjectival_variant('Aachen', 'Berlin'), 'unrelated names -> no match');
+  ok(!is_adjectival_variant('Aachen', 'Aachenite'), 'a different trailing suffix ("-ite") does not match');
 }
 
 # --- deterministic_candidates ------------------------------------------------
@@ -103,33 +111,54 @@ my %base_ctx = (name => 'Foo Formation', cc => 'FR', bottom => 90, top => 60,
 
 # --- verify_step2 -------------------------------------------------------------
 
-# (a) suffix fast path: no search, no LLM call at all
+# (a) rocktype-variant fast path: no search, no LLM call at all. "Formation"
+# and "Fm" are both in the same suffix class (the SAME per-language generic
+# word pool a real rock-type word like "Limestone" also lives in, Section 11
+# Q13), so this is the identical relationship as #9242's real "Hangenberg
+# Kalk"/"Hangenberg Limestone" -- Additional name, not Misspelling (this
+# used to be the "suffix fast path -> instant Misspelling" case before
+# 2026-10-22; see is_rocktype_variant's doc comment for why it changed).
 {
   my $o = StratOllama->new(transport => sub { die "should never be called\n" });
   my $r = verify_step2(%base_ctx, ollama => $o,
     siblings => [{ name => 'Foo Fm', confirmed => 1 }],
     suffix_classes => [['Formation', 'Fm']],
     hits_for => sub { die "should never be called\n" });
-  is($r->{status}, 'misspelling');
+  is($r->{status}, 'additional_name');
   is($r->{target}, 'Foo Fm');
-  is($r->{source}, 'suffix_fastpath');
+  is($r->{source}, 'rocktype_variant');
+}
+
+# (a1b) adjectival variant via the fast path (a CONFIRMED sibling): a bare
+# place name and its own adjectival/genitive form are both legitimate names
+# for the same place, not a spelling error (2026-10-22 user decision, real
+# example #9084/#9873 class: "Honsel"/"Honseler") -- Additional name, not
+# Misspelling, and also no search/LLM call, same as the other fast paths.
+{
+  my $o = StratOllama->new(transport => sub { die "should never be called\n" });
+  my $r = verify_step2(%base_ctx, name => 'Honsel', ollama => $o,
+    siblings => [{ name => 'Honseler', confirmed => 1 }],
+    hits_for => sub { die "should never be called\n" });
+  is($r->{status}, 'additional_name', 'bare name vs. confirmed adjectival sibling -> additional_name, not misspelling');
+  is($r->{target}, 'Honseler');
+  is($r->{source}, 'adjectival_variant');
 }
 
 # (a2) root-plus-rocktype: a bare CONFIRMED sibling (the "root") plus this
-# name being that root with one trailing generic rock-type word is Valid,
-# not Misspelling -- there's nothing to correct (2026-10-06 user decision,
-# from real concept 16685: "Roblin" confirmed valid, "Roblin Beds" and its
-# German translation "Roblin Schichten" should be Valid too, not
-# Misspelling). No search, no LLM call.
+# name being that root with one trailing generic rock-type word -- Additional
+# name (2026-10-22 user decision, superseding the narrower 2026-10-06
+# "Valid, nothing to correct" verdict for this exact bare-vs-decorated
+# shape, from real concept 16685: "Roblin" confirmed valid, siblings "Roblin
+# Beds"/"Roblin Schichten"). No search, no LLM call.
 {
   my $o = StratOllama->new(transport => sub { die "should never be called\n" });
   my $r = verify_step2(%base_ctx, ollama => $o,
     siblings => [{ name => 'Foo', confirmed => 1 }],
     suffix_classes => [['Formation', 'Fm']],
     hits_for => sub { die "should never be called\n" });
-  is($r->{status}, 'valid', '"Foo Formation" with bare confirmed sibling "Foo" -> Valid');
-  is($r->{source}, 'root_plus_rocktype');
-  is($r->{matched_sibling}, 'Foo');
+  is($r->{status}, 'additional_name', '"Foo Formation" with bare confirmed sibling "Foo" -> Additional name');
+  is($r->{source}, 'rocktype_variant');
+  is($r->{target}, 'Foo');
 }
 
 # (a3) same rule, reversed: THIS name is the bare root, and the confirmed
@@ -140,8 +169,8 @@ my %base_ctx = (name => 'Foo Formation', cc => 'FR', bottom => 90, top => 60,
     siblings => [{ name => 'Foo Formation', confirmed => 1 }],
     suffix_classes => [['Formation', 'Fm']],
     hits_for => sub { die "should never be called\n" });
-  is($r->{status}, 'valid', 'reversed: bare "Foo" with confirmed "Foo Formation" sibling -> Valid');
-  is($r->{source}, 'root_plus_rocktype');
+  is($r->{status}, 'additional_name', 'reversed: bare "Foo" with confirmed "Foo Formation" sibling -> Additional name');
+  is($r->{source}, 'rocktype_variant');
 }
 
 # (a4) a German rock-type word (suffix_classes pools every language's
@@ -152,7 +181,23 @@ my %base_ctx = (name => 'Foo Formation', cc => 'FR', bottom => 90, top => 60,
     siblings => [{ name => 'Roblin', confirmed => 1 }],
     suffix_classes => [['Beds', 'Schichten']],
     hits_for => sub { die "should never be called\n" });
-  is($r->{status}, 'valid', '"Roblin Schichten" (German) with bare confirmed "Roblin" -> Valid');
+  is($r->{status}, 'additional_name', '"Roblin Schichten" (German) with bare confirmed "Roblin" -> Additional name');
+}
+
+# (a5) base name same, DIFFERENT rock-type words on both sides (neither
+# bare) -- the brand-new case beyond is_root_plus_rocktype's old scope, real
+# example #9242: "Hangenberg Kalk" ("Kalk" = German for limestone) vs.
+# confirmed sibling "Hangenberg Limestone" and (separately) "Hangenberg
+# Shale" -- a genuinely different lithology, not even a translation.
+{
+  my $o = StratOllama->new(transport => sub { die "should never be called\n" });
+  my $r = verify_step2(%base_ctx, name => 'Hangenberg Kalk', ollama => $o,
+    siblings => [{ name => 'Hangenberg Limestone', confirmed => 1 }],
+    suffix_classes => [['kalk'], ['limestone', 'shale']],
+    hits_for => sub { die "should never be called\n" });
+  is($r->{status}, 'additional_name', 'different rock-type words, same base -> Additional name');
+  is($r->{target}, 'Hangenberg Limestone');
+  is($r->{source}, 'rocktype_variant');
 }
 
 # (b) a sibling's literal spelling is searched and confirms. The row's rank is
@@ -171,6 +216,42 @@ my %base_ctx = (name => 'Foo Formation', cc => 'FR', bottom => 90, top => 60,
   is($r->{target}, 'Foo Fm Alt', 'reported target is the bare spelling, no rank word added');
   is($r->{source}, 'sibling');
   is($r->{citation}{title}, 'x', 'citation captured');
+}
+
+# (b2) a NOT-YET-confirmed sibling's literal spelling is searched, confirms
+# live, AND is a rocktype-variant match for this name -- Additional name,
+# same as the (a2)/(a3)/(a4)/(a5) fast-path cases above, just reached via a
+# live search instead of the pipeline's confirmed-so-far tracking. Caught
+# live, 2026-10-20 (a real Germany sample run): the fast path only fires for
+# a sibling already marked `confirmed` when THIS row started, so a sibling
+# reached LATER in the same group -- and only confirmed by this very call --
+# was falling through to the plain sibling loop below and getting
+# mislabeled Misspelling ("Adorf Bänderschiefer" vs. sibling "Adorf";
+# "Dasberg Sandstone" vs. sibling "Dasberg").
+{
+  my ($o) = ollama_with(content_resp(), judgment_resp());
+  my $r = verify_step2(%base_ctx, ollama => $o,
+    siblings => [{ name => 'Foo', confirmed => 0 }],
+    suffix_classes => [['Formation', 'Fm']],
+    hits_for => sub { $_[0] eq 'Foo Formation' ? ({ source => 's2', title => 'x', venue => 'v', year => 2020 }) : () });
+  is($r->{status}, 'additional_name', 'not-yet-confirmed root sibling, found live -> Additional name, not Misspelling');
+  is($r->{source}, 'rocktype_variant');
+  is($r->{target}, 'Foo');
+}
+
+# (b3) same adjectival-variant rule as (a1b), but reached via a live search
+# against a NOT-YET-confirmed sibling instead of the fast path -- real
+# example #9084: "Göttelborner" confirmed against sibling "Göttelborn",
+# which wasn't yet marked confirmed when "Göttelborner" itself started
+# (processed earlier in the same group).
+{
+  my ($o) = ollama_with(content_resp(), judgment_resp());
+  my $r = verify_step2(%base_ctx, name => 'Göttelborner', ollama => $o,
+    siblings => [{ name => 'Göttelborn', confirmed => 0 }],
+    hits_for => sub { $_[0] eq 'Göttelborn Formation' ? ({ source => 's2', title => 'x', venue => 'v', year => 2020 }) : () });
+  is($r->{status}, 'additional_name', 'adjectival sibling confirmed live -> additional_name, not misspelling');
+  is($r->{target}, 'Göttelborn');
+  is($r->{source}, 'adjectival_variant');
 }
 
 # (c) no sibling confirms -> deterministic (generic-typo) candidate succeeds,
@@ -197,6 +278,104 @@ my %base_ctx = (name => 'Foo Formation', cc => 'FR', bottom => 90, top => 60,
   is($r->{status}, 'misspelling');
   is($r->{target}, 'Foo Baz');
   is($r->{source}, 'typo');
+}
+
+# (d2) an LLM candidate that's a real, confirmable unit but NOT actually
+# close to the given spelling -> rejected before it's even searched, not
+# accepted as a misspelling. Caught live, 2026-10-20 (a real Germany sample
+# run): the LLM's own "word_level" category proposed "Bergdorf" for "Dorp"
+# and "Gipskeuper"/"Schilfsandstein" for "Feuerletten" -- each a genuinely
+# different, independently-confirmable real unit, which used to get accepted
+# as "the correction" once the search-and-judge step confirmed it existed at
+# all. hits_for below dies if ever called with the implausible candidate's
+# search term, proving it's filtered out before costing a search/LLM call.
+{
+  my ($o) = ollama_with(candidates_resp({ spelling => 'Bergdorf', category => 'word_level', rationale => 'x' }));
+  my $r = verify_step2(%base_ctx, name => 'Dorp', ollama => $o,
+    siblings => [],
+    hits_for => sub { die "should never search the implausible candidate '$_[0]'\n" });
+  is($r->{status}, 'unresolved', 'an unrelated-word "correction" is rejected, not confirmed');
+}
+
+# (d2b) a pure word-REORDER (same words, different order) is still plausible,
+# even though its raw character edit distance is large -- a recognized
+# pattern for Romance-language names (real France sample data: "Falun de
+# Jeurs" / "Jeurs de Falun"), not evidence of a different unit.
+{
+  my ($o) = ollama_with(candidates_resp({ spelling => 'Bar Foo', category => 'word_level', rationale => 'x' }),
+                         content_resp(), judgment_resp());
+  my $r = verify_step2(%base_ctx, name => 'Foo Bar', ollama => $o,
+    siblings => [],
+    hits_for => sub { $_[0] eq 'Bar Foo Formation' ? ({ source => 's2', title => 'x', venue => 'v', year => 2020 }) : () });
+  is($r->{status}, 'misspelling', 'word reorder is searched and accepted, not rejected on edit distance alone');
+  is($r->{target}, 'Bar Foo');
+}
+
+# (d3) the SAME plausibility gate does NOT apply to a sibling's literal
+# spelling, however different it looks -- concept-group siblings are
+# PBDB-curated as the same real unit regardless of spelling distance, by
+# design (real example: France sample stratn_no=24906 "Vachères limestones"
+# rescued by its own sibling "Calcaires de Vacheres" -- a French translation
+# with essentially no character overlap with the given English name, but
+# still the correct, intended documentation for this row, not a different
+# stratum).
+{
+  my ($o) = ollama_with(content_resp(), judgment_resp());
+  my $r = verify_step2(%base_ctx, name => 'Vacheres limestones', ollama => $o,
+    siblings => [{ name => 'Calcaires de Vacheres', confirmed => 0 }],
+    hits_for => sub { $_[0] eq 'Calcaires de Vacheres Formation'
+      ? ({ source => 's2', title => 'x', venue => 'v', year => 2020 }) : () });
+  is($r->{status}, 'misspelling', 'a wildly-different-looking sibling spelling still rescues the row');
+  is($r->{target}, 'Calcaires de Vacheres');
+  is($r->{source}, 'sibling');
+}
+
+# (d4) a "translation" category LLM candidate shares no characters with the
+# original name at all -- normally rejected by the plausibility gate, but
+# EXEMPT for this one category (2026-10-22 user decision: a translation is
+# the same real unit under its conventional literature name in a different
+# language, not a misspelling -- e.g. real Germany sample data "Copper
+# Shale"/"Kupferschiefer"). Confirming it gets its own 'additional_name'
+# status, not 'misspelling'.
+{
+  my ($o) = ollama_with(candidates_resp({ spelling => 'Kupferschiefer', category => 'translation', rationale => 'x' }),
+                         content_resp(), judgment_resp());
+  my $r = verify_step2(%base_ctx, name => 'Copper Shale', ollama => $o,
+    siblings => [],
+    hits_for => sub { $_[0] eq 'Kupferschiefer Formation' ? ({ source => 's2', title => 'x', venue => 'v', year => 2020 }) : () });
+  is($r->{status}, 'additional_name', 'a confirmed translation candidate gets its own status, not misspelling');
+  is($r->{target}, 'Kupferschiefer');
+  is($r->{source}, 'translation');
+}
+
+# (d5) a "word_level" candidate with the SAME low character overlap as (d4)
+# is still rejected -- the exemption is specific to the 'translation'
+# category label, not "anything orthographically unrelated that happens to
+# confirm".
+{
+  my ($o) = ollama_with(candidates_resp({ spelling => 'Kupferschiefer', category => 'word_level', rationale => 'x' }));
+  my $r = verify_step2(%base_ctx, name => 'Copper Shale', ollama => $o,
+    siblings => [],
+    hits_for => sub { die "should never search the implausible candidate '$_[0]'\n" });
+  is($r->{status}, 'unresolved', 'the same spelling under "word_level" is still gated out');
+}
+
+# (d6) a "translation" candidate that's orthographically CLOSE to the
+# original (would pass the plausibility gate on edit distance alone) still
+# gets the 'additional_name' status, not 'misspelling' -- the category label
+# decides the status, not how far apart the spellings look. Real Germany
+# sample data, caught live 2026-10-22: #2017 "Belemniten-Schichten" (hyphen)
+# vs. "Belemnitenschichten" (joined) -- a German compound-word hyphenation
+# convention difference, not an error, even though it's a one-character
+# edit.
+{
+  my ($o) = ollama_with(candidates_resp({ spelling => 'Belemnitenschichten', category => 'translation', rationale => 'x' }),
+                         content_resp(), judgment_resp());
+  my $r = verify_step2(%base_ctx, name => 'Belemniten-Schichten', ollama => $o,
+    siblings => [],
+    hits_for => sub { $_[0] eq 'Belemnitenschichten Formation' ? ({ source => 's2', title => 'x', venue => 'v', year => 2020 }) : () });
+  is($r->{status}, 'additional_name', 'a close-spelled but "translation"-labeled candidate still gets additional_name');
+  is($r->{target}, 'Belemnitenschichten');
 }
 
 # (e) two siblings both confirm -> LLM tie-break picks one

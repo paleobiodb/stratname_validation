@@ -27,8 +27,14 @@ our @EXPORT_OK = qw(process_name run_group);
 #   in place when a positional-modifier name is newly confirmed),
 #   suffix_classes => [ [...], ... ])
 # -> { stratn_no, name, rank, rank_full, rank_mode, raw_status =>
-#        'valid'|'misspelling'|'wrong_country'|'unresolved'|'pipeline_error',
+#        'valid'|'misspelling'|'additional_name'|'wrong_country'|'unresolved'|
+#        'pipeline_error',
 #      ...evidence fields depending on raw_status... }
+# 'additional_name' (2026-10-22): Step 2 confirmed a real literature name for
+# this unit that's a TRANSLATION of the given name (a different language than
+# the literature conventionally uses), not a misspelling of it -- see
+# StratStep2::verify_step2. Carries the same target/citation shape as
+# 'misspelling'.
 # Never dies: any exception anywhere in the chain (a network failure that
 # exhausted StratHTTP's retries, a DB hiccup, anything unexpected) is caught
 # here and turned into raw_status => 'pipeline_error' with a `note` -- a single
@@ -180,8 +186,8 @@ sub _after_step1 {
     return { %base, raw_status => 'valid', hit => undef, age_suspect => 0,
              rank_stated_in_hit => undef, rank_correction_candidate => undef };
   }
-  if ($r2->{status} eq 'misspelling') {
-    return { %base, raw_status => 'misspelling', target => $r2->{target}, citation => $r2->{citation},
+  if ($r2->{status} eq 'misspelling' || $r2->{status} eq 'additional_name') {
+    return { %base, raw_status => $r2->{status}, target => $r2->{target}, citation => $r2->{citation},
              rank_stated_in_hit => $r2->{rank_stated_in_hit},
              rank_correction_candidate => $r2->{rank_correction_candidate} };
   }

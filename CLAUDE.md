@@ -422,6 +422,150 @@ connections) both up. No remaining environment blockers for Phase 3's LLM/DB orc
   false positive, see the homonym finding below) and "Hell Creek Formation" (the genuine
   correction); the tie-break correctly picked the real one over the false positive, a good
   validation of the multi-candidate design self-correcting a per-hit judgment miss.
+  **Plausibility gate on LLM candidates, and the separate "Additional name" status
+  (2026-10-20/22 user findings and decision):** a real Germany sample run caught
+  `generate_llm_candidates`'s "word_level" category proposing a thematically-plausible but
+  orthographically-UNRELATED real unit ("Dorp"->"Bergdorf", "Feuerletten"->"Gipskeuper") --
+  evidence of a DIFFERENT real stratum, not a misspelling, which used to get accepted as "the
+  correction" once a real search confirmed it existed at all. Fixed with `_plausible_misspelling`
+  (a length-scaled Damerau-Levenshtein gate, same formula as `StratStep1`'s own name-presence
+  pre-filter, with a same-bag-of-words permutation exemption for legitimate word-order variants
+  like real France data "Falun de Jeurs"/"Jeurs de Falun") applied ONLY to
+  `generate_llm_candidates`'s output -- never to concept-group siblings or the deterministic
+  generic-typo/positional-modifier sources, which are already trusted/curated. Reviewing the
+  gate's own rejections then surfaced a SEPARATE real pattern it was also (correctly, by its own
+  logic, but not what's wanted) rejecting: genuine cross-language TRANSLATIONS of the same real
+  unit ("Copper Shale"/"Kupferschiefer", "Red Saltclay"/"Roter Salzton" -- both literal German
+  translations of real, famous units), which share no characters with the original by definition
+  and so look identical to the "Dorp"/"Bergdorf" false positives from the gate's point of view,
+  but represent a completely different, legitimate relationship: not a misspelling of the given
+  name, and not a different stratum either, just the same unit under the name the literature
+  conventionally uses in a different language. **2026-10-22 user decision: give these their own
+  classification, "Additional name," distinct from Misspelling.** Implemented as a new
+  "translation" candidate category the LLM can propose (alongside typo/diacritic/word_level,
+  with its own prompt wording making clear it's expected to share no letters with the original
+  and should only be proposed when the model has a genuine, specific native-language name in
+  mind, not a guess) -- `_plausible_misspelling`'s gate is skipped specifically for this
+  category, and a winning candidate from it produces `status => 'additional_name'`
+  (`StratStep2::verify_step2`) rather than `'misspelling'`, threaded through unchanged by
+  `StratPipeline` (`raw_status => 'additional_name'`, same target/citation shape as misspelling)
+  to `StratGroupReconcile` (`final_classification => 'Additional name'`, documented exactly like
+  Misspelling -- `final_corrected_name` always holds the discovered name, with its citation).
+  `StratOutput`'s CSV schema needed no changes: the existing `corrected_name`/
+  `bibliographic_reference` columns are reused as-is, just carrying this new classification
+  string. Deliberately NOT extended to the sibling-literal-spelling path or the Step 2b
+  group-rescue fallback (both stay Misspelling even when the matched spelling happens to be a
+  translation, e.g. real France data stratn_no=24906 "Vacheres limestones" rescued by sibling
+  "Calcaires de Vacheres") -- those sources are PBDB-curated concept-group siblings, a trusted
+  relationship distinct from the LLM's own free-form guessing that this fix targets.
+  **Live re-verification (2026-10-22) caught a real prompt-tuning regression, fixed the same
+  day:** re-running the three real Germany cases that motivated "Additional name" against the
+  live GPU backend showed the mechanism working (a "translation" candidate like
+  "Kupferschiefer" WAS generated and searched, bypassing the plausibility gate) but the overall
+  outcome regressed from the ORIGINAL full sample run -- comparing `germany_sample.log` (the
+  original run) against the retry's own log line by line: for stratn_no=5149 ("Copper Shale",
+  a Poland-located sibling row), the original run had the model try FIVE guesses in one call
+  ("Miedziowa", "Miedźnik", "Miedziówka", "Cuprum Shale", "Kupferschiefer" -- the last one
+  confirmed); the retry, under the new longer/more-hedged prompt, proposed only ONE guess
+  ("Łupek miedziany", a literal-but-not-actually-used Polish rendering) and gave up. For
+  stratn_no=19422 ("Red Saltclay"), the original run's very FIRST guess was "Roter Salzton"
+  (confirmed immediately); the retry proposed NO candidates at all. Root cause: the added
+  caution in the first "translation" prompt draft ("only propose one when you have a genuine,
+  specific native-language name in mind, not a guess") made the model noticeably more
+  conservative across EVERY category, not just translation -- and since confirmation depends
+  entirely on the model happening to propose the one real term among however many guesses it's
+  willing to make, a more cautious model that tries fewer guesses finds fewer real units, even
+  though the underlying search-and-verify machinery is unaffected. **2026-10-22 user decision:
+  "loosen the prompt to encourage more attempts."** Rewrote `_candidate_gen_prompt` to
+  explicitly tell the model most names have SEVERAL plausible variants worth trying, to use as
+  much of the `max_candidates` budget as it can, and that it's not responsible for filtering
+  out bad typo/diacritic/word_level guesses itself -- `_plausible_misspelling`'s deterministic
+  gate downstream already does that, so the prompt no longer needs the model to self-censor
+  before proposing (this is the actual fix for the regression: relying on the existing
+  deterministic gate to do the filtering, rather than prompt-level caution, means more guesses
+  can safely be encouraged without reopening the original "different strata" false-positive
+  hole). Also fixed the real logic error behind the Polish mistranslation specifically: a
+  "translation" candidate is NOT necessarily a literal word-for-word rendering into the GIVEN
+  row's own country's language -- many units are conventionally known throughout the
+  literature, even in other countries' own papers, by whichever country's/language's name
+  first described them (so "Kupferschiefer" is the right translation guess for a Polish
+  occurrence too, not a literal Polish word) -- and the model should propose more than one
+  translation candidate when both a literal local rendering AND a different, more
+  internationally conventional name plausibly come to mind, rather than picking just one.
+  **"translation" broadened beyond cross-language (2026-10-22 user finding):** two more real
+  Germany sample rows -- #2017 "Belemniten-Schichten" (hyphenated) confirmed via "word_level"
+  against "Belemnitenschichten" (joined, same German compound word, just a hyphenation-
+  convention difference), and #4886 "Coblenz Schichten" confirmed against "Koblenzer
+  Schichten" ("Coblenz" being the old French-derived spelling of Koblenz, plus a noun-compound-
+  vs-adjectival-genitive grammar difference) -- were landing as Misspelling even though neither
+  is actually a spelling ERROR, the same relationship "Additional name" exists for. Both were
+  orthographically close enough to pass `_plausible_misspelling`'s gate as an ordinary
+  "word_level" correction, revealing that edit distance was never the right test for this
+  category to begin with -- a legitimate alternate name/rendering for the same unit can be
+  close OR far from the original (cross-language renderings are far; a hyphenation or archaic-
+  spelling variant can be one character apart). Rewrote `_candidate_gen_prompt` to frame the
+  category choice around the real underlying question -- "is the given name actually WRONG (an
+  error -- typo/diacritic/word_level), or just a DIFFERENT, equally legitimate name/rendering
+  for the exact same unit (translation)" -- and explicitly listed hyphenation/compounding
+  convention, archaic/alternate place-name spelling, and compound-noun-vs-adjectival-genitive
+  grammar alongside cross-language rendering as cases that belong under "translation", not
+  "word_level". No change needed to `_plausible_misspelling`'s exemption logic itself (already
+  unconditional for the "translation" category, regardless of edit distance) -- only the
+  model's own category CHOICE needed fixing, via the prompt.
+  **Additional name also extended to the SIBLING-match paths, not just the LLM candidate path
+  (2026-10-22 user finding, real examples #9084 "Göttelborner"/sibling "Göttelborn" and #9873
+  "Honsel"/sibling "Honseler"):** both are a bare German place name vs. its own adjectival/
+  genitive "+er" form -- the exact same family as the pre-existing `is_adjectival_variant`
+  (renamed from private `_adjectival_suffix_match`) "-an"/"-ian" rule ("Aachen"/"Aachenian"),
+  just a different ending, so "er" was added to that check's suffix list. Both real examples
+  were landing as Misspelling because they're matched via CONCEPT-GROUP SIBLINGS, not an LLM
+  candidate -- a path the original "Additional name" design had deliberately EXCLUDED
+  (siblings/group-rescue "stay Misspelling even when the matched spelling happens to be a
+  translation", confirmed via the real France #24906 case). That exclusion is still right for
+  #24906 (a genuinely different word-level/word-order relationship, not an adjectival-suffix
+  one) -- the fix here is narrower and more targeted: `is_adjectival_variant` is now checked
+  explicitly at THREE sibling-match sites that previously always produced 'misspelling'/
+  'Misspelling' unconditionally: `StratStep2::verify_step2`'s confirmed-sibling fast path (no
+  search at all), its live not-yet-confirmed-sibling search loop (real example #9084's actual
+  path -- "Göttelborn" wasn't yet marked confirmed when "Göttelborner" was processed), and
+  `StratGroupReconcile::reconcile_group`'s own Step 2b group-rescue fallback (real example
+  #9873's actual path -- ITS OWN search never confirmed any form at all, so the no-search,
+  closest-by-edit-distance rescue is what picked sibling "Honseler", and needed the same
+  carve-out `is_root_plus_rocktype` already has there). A %ADDITIONAL_NAME_SOURCE lookup
+  (`translation`, `adjectival_variant`) replaces `verify_step2`'s earlier single string
+  comparison against `'translation'` now that there are two qualifying sources. Live-verified:
+  both #9084 and #9873 now classify as Additional name against the real GPU backend, and
+  #24713/#15454/#24906 (the positional-modifier and non-adjectival sibling cases checked
+  earlier) remain correctly unaffected since none of them match `is_adjectival_variant`.
+  **Generalized further the same day to rock-type-word differences, SUPERSEDING the
+  2026-10-06 root_plus_rocktype-is-Valid decision entirely (real example #9242 "Hangenberg
+  Kalk"/sibling "Hangenberg Limestone"/sibling "Hangenberg Shale"):** "whenever the base name
+  is the same but the rock type is different, or the original name is missing a rock type and
+  the searched name has one, or vice versa, that should be an additional name" -- note this
+  explicitly includes the bare-root-vs-root-plus-rocktype case `is_root_plus_rocktype` already
+  detected, which used to be Valid with nothing to correct; that verdict no longer applies
+  anywhere. New `is_rocktype_variant($name, $other, \@suffix_classes)` subsumes
+  `is_root_plus_rocktype` (whose own bare-vs-decorated check is literally one of
+  `is_rocktype_variant`'s two cases) and ALSO catches the new "both sides decorated, but with
+  a DIFFERENT rock-type word" case via a new `_strip_any_rocktype` helper (tries every word in
+  every suffix_classes language-class independently on each side, unlike the old
+  `suffix_fastpath_misspelling`'s same-class-only requirement) -- checked at the same three
+  sibling-match sites as `is_adjectival_variant` (verify_step2's fast path, its live sibling
+  loop, and StratGroupReconcile's group-rescue fallback), all now mapping to Additional name
+  with a citation (unlike the old root_plus_rocktype verdict's "nothing to correct, no
+  citation" convention -- Additional name DOES state a real discovered name, so IS cited, the
+  same as the ordinary Misspelling rescue). `is_root_plus_rocktype` itself is kept as a tested,
+  reusable building block, just no longer called anywhere for a 'valid'/'Valid' verdict.
+  **Also removed `suffix_fastpath_misspelling` entirely** (function, export, and its own
+  direct unit tests, replaced with ones against `is_rocktype_variant`/`is_adjectival_variant`
+  directly): its suffix_classes-based matching turned out to be a strict SUBSET of what the
+  new, more general `is_rocktype_variant` catches (same stem, different suffix word -- the
+  only difference was requiring both words come from the identical per-language class, which
+  `is_rocktype_variant` doesn't require), and its adjectival-match delegation was already
+  redundant with the `is_adjectival_variant` check already run immediately before it at every
+  real call site -- keeping it would have left it silently unreachable dead code rather than
+  genuinely being superseded. Live-verified against the real GPU backend: #9242 now classifies
+  as Additional name.
 - `StratWrongCountry` — Wrong Country determination (Section 2/Q18-19), consuming
   `verify_step1`'s `country_mismatch` list (now carries `age_tier`/`rank_stated_in_hit` per
   entry too, added for this). `cross_border_rescue` is the deterministic, no-LLM check first:
