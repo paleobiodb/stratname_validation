@@ -9,9 +9,16 @@ package StratGroupReconcile;
 # Per name, in order:
 #   1. raw_status 'valid'   -> Valid (carrying a soft-mode rank_correction_candidate
 #      through as a final corrected rank + citation, same "one hit is enough" bar
-#      already used for validity itself).
+#      already used for validity itself; also how a cross_border_rescue's own
+#      confirming hit's differing rank reaches final_corrected_rank, since that
+#      path also returns raw_status 'valid' -- 2026-10-23 fix, see
+#      StratWrongCountry::determine_wrong_country).
 #   2. raw_status 'wrong_country' -> Wrong Country, countries always documented
 #      (Section 11 Q19 -- no bare-flag exception, unlike Misspelling/Invalid rank).
+#      Also carries a rank_correction_candidate through to final_corrected_rank
+#      exactly like Valid above (2026-10-23 fix: a hit confirming the same unit
+#      in a neighboring country at a different rank used to produce no rank
+#      signal at all).
 #   3. raw_status 'pipeline_error' -> passed through untouched, for Phase 7's
 #      manual review pass (Section 7 -- never silently become a real classification).
 #   4. raw_status 'misspelling' (this row's OWN Step 1b-both-forms/Step 2 search
@@ -131,6 +138,12 @@ sub reconcile_group {
     if ($status eq 'wrong_country') {
       $r->{final_classification} = 'Wrong country';
       $r->{final_wrong_country}  = $r->{countries};
+      # 2026-10-23 user finding: the confirming hit's own stated rank, when it
+      # differs from this row's given rank, used to be silently dropped --
+      # same field/treatment as the plain 'valid' branch above, just also
+      # applied here since Wrong Country previously never looked at rank at
+      # all (StratWrongCountry::determine_wrong_country now computes this).
+      $r->{final_corrected_rank} = $r->{rank_correction_candidate} if $r->{rank_correction_candidate};
       $r->{final_bibliographic_reference} = $r->{hit} if $r->{hit};
       next;
     }

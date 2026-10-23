@@ -69,6 +69,7 @@ is_deeply(determine_wrong_country(%base, country_mismatch => [], ollama => undef
   is($r->{status}, 'cross_border_rescue');
   is($r->{matched_country}, 'DE');
   is($r->{hit}, $hit, 'carries the matched mismatch entry\'s own hit (2026-10-06, for a bibliographic_reference citation)');
+  is($r->{rank_correction_candidate}, undef, 'no rank stated in the hit -> no correction candidate');
 }
 
 # genuine wrong country: same_unit confirmed, no sibling to rescue via
@@ -80,6 +81,39 @@ is_deeply(determine_wrong_country(%base, country_mismatch => [], ollama => undef
   is($r->{status}, 'wrong_country');
   is_deeply($r->{countries}, ['Germany']);
   is($r->{hit}, $hit, 'carries the confirming mismatch entry\'s hit');
+  is($r->{rank_correction_candidate}, undef, 'no rank stated in the hit -> no correction candidate');
+}
+
+# --- rank_correction_candidate (2026-10-23 user finding: a real gap) --------
+# A hit confirming the same unit in a neighboring country can ALSO state a
+# different rank than this row's own given rank -- that signal used to be
+# silently dropped for both outcomes; now it rides along the same way a
+# given-country Valid's own rank_correction_candidate already does.
+{
+  # cross_border_rescue: the matched entry states a different rank
+  my $o = StratOllama->new(transport => sub { die "should never be called\n" });
+  my $r = determine_wrong_country(%base, ollama => $o,
+    country_mismatch => [{ country_mentioned => 'Germany', hit => $hit, age_tier => 1,
+                            rank_stated_in_hit => 'Member' }],
+    sibling_ccs => ['DE']);
+  is($r->{status}, 'cross_border_rescue');
+  is($r->{rank_correction_candidate}, 'Member', 'differing rank stated in the rescuing hit is surfaced');
+
+  # cross_border_rescue: the matched entry states the SAME rank -> no candidate
+  $r = determine_wrong_country(%base, ollama => $o,
+    country_mismatch => [{ country_mentioned => 'Germany', hit => $hit, age_tier => 1,
+                            rank_stated_in_hit => 'Formation' }],
+    sibling_ccs => ['DE']);
+  is($r->{rank_correction_candidate}, undef, 'rank matches given rank -> no spurious candidate');
+
+  # genuine wrong_country: the confirming entry states a different rank
+  $o = ollama_with(same_unit_resp());
+  $r = determine_wrong_country(%base, ollama => $o,
+    country_mismatch => [{ country_mentioned => 'Germany', hit => $hit, age_tier => 1,
+                            rank_stated_in_hit => 'Member' }],
+    sibling_ccs => ['FR']);
+  is($r->{status}, 'wrong_country');
+  is($r->{rank_correction_candidate}, 'Member', 'differing rank from the confirming hit is surfaced for wrong_country too');
 }
 
 # coincidental homonym: judged not the same unit -> discarded

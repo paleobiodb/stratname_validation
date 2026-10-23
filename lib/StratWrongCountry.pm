@@ -162,14 +162,33 @@ sub judge_wrong_country_hit {
   return { pipeline_error => "malformed same_unit judgment after $MAX_LLM_ATTEMPTS attempts" };
 }
 
+# _rank_correction($rank_full, $stated) -> $stated if it's a real, differing
+# rank statement, else undef. Same "one hit's explicit, differing rank
+# statement is a signal worth surfacing" spirit as
+# StratStep1::verify_step1's own rank_correction_candidate (Section 1/Section
+# 8) -- computed here against a MISMATCHED-COUNTRY hit's own stated rank,
+# since verify_step1's 'other'-country branch never applies any rank_mode
+# logic at all (the country itself is already the discrepancy being
+# resolved there, so it just records whatever rank the hit states,
+# unconditionally).
+sub _rank_correction {
+  my ($rank_full, $stated) = @_;
+  return undef unless defined $stated && length $stated;
+  return undef unless defined $rank_full && length $rank_full;
+  return undef if lc($stated) eq lc($rank_full);
+  return $stated;
+}
+
 # determine_wrong_country(name, rank_full, bottom, top, given_country_name,
 #   given_cc (this row's own given `cc`, for the geological-neighbor check
 #   below -- `given_country_name` alone, a resolved display name, isn't a
 #   lookup key %neighbor understands),
 #   country_mismatch => [...] (from verify_step1), sibling_ccs => [...] (this
 #   concept group's OTHER rows' own given `cc` values), ollama => $ollama)
-# ->   { status => 'cross_border_rescue', matched_country => $cc, hit => $hit }
-#    | { status => 'wrong_country', countries => [...], judged => [...], hit => $hit }
+# ->   { status => 'cross_border_rescue', matched_country => $cc, hit => $hit,
+#        rank_correction_candidate => $rank|undef }
+#    | { status => 'wrong_country', countries => [...], judged => [...], hit => $hit,
+#        rank_correction_candidate => $rank|undef }
 #    | { status => 'homonym', judged => [...] }
 #    | { status => 'none' }   -- nothing to decide (no mismatched hits at all)
 # `hit` (2026-10-06, both success cases) is the mismatched hit that actually
@@ -178,17 +197,28 @@ sub judge_wrong_country_hit {
 # when more than one mismatch entry confirmed (same "one hit is enough"
 # citation spirit used everywhere else in this pipeline) -- a
 # bibliographic_reference citation for the caller, never used to decide
-# anything.
+# anything. `rank_correction_candidate` (2026-10-23 user finding: a real gap,
+# not a prior decision) is that SAME hit's own `rank_stated_in_hit`, when it
+# differs from this row's given rank -- previously captured on the
+# `country_mismatch` entry by verify_step1 but then silently dropped: a hit
+# confirming the SAME unit in a neighboring country at a DIFFERENT rank used
+# to come out as plain Valid (cross_border_rescue) or Wrong country
+# (wrong_country) with no rank signal at all, even though the exact same
+# single-hit evidence would have produced a rank_correction_candidate had the
+# country matched. Deliberately tied to the SAME entry that backs `hit`
+# (not independently chosen), so both pieces of documentation trace back to
+# one piece of evidence rather than mixing two different hits.
 sub determine_wrong_country {
   my (%a) = @_;
   my @mismatch = @{ $a{country_mismatch} // [] };
   return { status => 'none' } unless @mismatch;
 
   if (my ($cc, $m) = _cross_border_match(\@mismatch, $a{sibling_ccs} // [])) {
-    return { status => 'cross_border_rescue', matched_country => $cc, hit => $m->{hit} };
+    return { status => 'cross_border_rescue', matched_country => $cc, hit => $m->{hit},
+             rank_correction_candidate => _rank_correction($a{rank_full}, $m->{rank_stated_in_hit}) };
   }
 
-  my (@confirmed, @judged, $first_hit);
+  my (@confirmed, @judged, $first_entry);
   for my $m (@mismatch) {
     my $j = judge_wrong_country_hit($a{ollama}, $m,
       name => $a{name}, rank_full => $a{rank_full}, bottom => $a{bottom}, top => $a{top},
@@ -202,13 +232,14 @@ sub determine_wrong_country {
     my $mentioned_cc = StratCountry::code_for_name($m->{country_mentioned});
     next unless are_geological_neighbors($a{given_cc}, $mentioned_cc);
     push @confirmed, $m->{country_mentioned};
-    $first_hit //= $m->{hit};
+    $first_entry //= $m;
   }
   return { status => 'homonym', judged => \@judged } unless @confirmed;
 
   my %seen;
   my @countries = grep { !$seen{ lc $_ }++ } @confirmed;
-  return { status => 'wrong_country', countries => \@countries, judged => \@judged, hit => $first_hit };
+  return { status => 'wrong_country', countries => \@countries, judged => \@judged, hit => $first_entry->{hit},
+           rank_correction_candidate => _rank_correction($a{rank_full}, $first_entry->{rank_stated_in_hit}) };
 }
 
 1;

@@ -54,6 +54,32 @@ sub cls { my ($raw) = @_; my %by; $by{$_->{stratn_no}} = $_->{final_classificati
   is($raw->[1]{final_bibliographic_reference}{title}, 'the German hit');
 }
 
+# Wrong country whose confirming hit ALSO states a different rank than given
+# -- 2026-10-23 user finding: this used to be silently dropped (Wrong Country
+# carried no rank field at all); now final_corrected_rank is populated the
+# same way the plain Valid branch already does.
+{
+  my $raw = reconcile_group([
+    { stratn_no => 1, name => 'Foo Fm', rank => 'Fm', raw_status => 'wrong_country',
+      countries => ['Germany'], hit => { title => 'the German hit' }, rank_correction_candidate => 'Mbr' },
+  ]);
+  is($raw->[0]{final_classification}, 'Wrong country');
+  is($raw->[0]{final_corrected_rank}, 'Mbr', 'rank discrepancy from the confirming hit is no longer dropped');
+}
+
+# Cross-border rescue (raw_status 'valid' with a rank_correction_candidate,
+# exactly like the plain given-country Valid case) -- same 2026-10-23 fix,
+# reaching the SAME 'valid' branch above, so no dedicated code path was
+# needed, just StratWrongCountry/StratPipeline actually populating the field.
+{
+  my $raw = reconcile_group([
+    { stratn_no => 1, name => 'Foo Fm', rank => 'Fm', raw_status => 'valid',
+      cross_border_rescue => 'DE', hit => { title => 'the German hit' }, rank_correction_candidate => 'Mbr' },
+  ]);
+  is($raw->[0]{final_classification}, 'Valid');
+  is($raw->[0]{final_corrected_rank}, 'Mbr', 'rank discrepancy from the cross-border rescuing hit is no longer dropped');
+}
+
 # pipeline_error passes through untouched, never a silent real classification
 {
   my $raw = reconcile_group([{ stratn_no => 1, name => 'Foo', rank => 'Fm', raw_status => 'pipeline_error' }]);

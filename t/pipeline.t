@@ -31,6 +31,8 @@ sub judgment_resp {
   return content_resp(JSON::PP::encode_json(\%d));
 }
 sub candidates_resp { my (@c) = @_; content_resp(JSON::PP::encode_json({ candidates => \@c })) }
+sub same_unit_resp { my (%f) = @_;
+  content_resp(JSON::PP::encode_json({ same_unit => JSON::PP::true, reasoning => 'x', %f })) }
 
 my %base_row = (stratn_no => 1, rank => 'Fm', cc => 'FR', early_age => 90, late_age => 60,
                 rank_mode => 'soft', db => $db, tools => $tools);
@@ -82,10 +84,36 @@ my %base_row = (stratn_no => 1, rank => 'Fm', cc => 'FR', early_age => 90, late_
   is($r->{hit}{title}, 'x', 'the matched mismatch hit is threaded through for a citation (2026-10-06)');
 }
 
+# (c2)/(d2) the SAME two scenarios, but the mismatched hit ALSO states a
+# different rank than this row's own given rank ('Fm') -- 2026-10-23 user
+# finding: this used to be silently dropped for both outcomes; now it
+# threads through as rank_correction_candidate on the raw result, same as
+# the ordinary given-country Valid path already does.
+{
+  my $o = ollama_with(
+    content_resp('mentions Germany'),
+    judgment_resp(country_match => 'other', country_mentioned => 'Germany', rank_stated_in_hit => 'Mbr'),
+    content_resp(JSON::PP::encode_json({ same_unit => JSON::PP::true, reasoning => 'x' })),
+  );
+  my $r = process_name(%base_row, name => 'Baz', ollama => $o, sibling_ccs => [],
+    hits_for => sub { ({ source => 's2', title => 'x', venue => 'v', year => 2020 }) });
+  is($r->{raw_status}, 'wrong_country');
+  is($r->{rank_correction_candidate}, 'Mbr', 'a differing rank in the Wrong Country hit is surfaced');
+}
+{
+  my $o = ollama_with(content_resp('mentions Germany'),
+    judgment_resp(country_match => 'other', country_mentioned => 'Germany', rank_stated_in_hit => 'Mbr'));
+  my $r = process_name(%base_row, name => 'Qux', ollama => $o, sibling_ccs => ['DE'],
+    hits_for => sub { ({ source => 's2', title => 'x', venue => 'v', year => 2020 }) });
+  is($r->{raw_status}, 'valid');
+  is($r->{cross_border_rescue}, 'DE');
+  is($r->{rank_correction_candidate}, 'Mbr', 'a differing rank in the cross-border rescuing hit is surfaced');
+}
+
 # (e) Step 2 finds a misspelling correction
 {
   my $o = ollama_with(candidates_resp({ spelling => 'Fixed Bar', category => 'typo', rationale => 'x' }),
-                       content_resp(), judgment_resp());
+                       content_resp(), judgment_resp(), same_unit_resp());
   my $r = process_name(%base_row, name => 'Fixxed Bar', ollama => $o, siblings => [],
     hits_for => sub { $_[0] eq 'Fixed Bar Formation' ? ({ source => 's2', title => 'x', venue => 'v', year => 2020 }) : () });
   is($r->{raw_status}, 'misspelling');
@@ -97,7 +125,7 @@ my %base_row = (stratn_no => 1, rank => 'Fm', cc => 'FR', early_age => 90, late_
 # target/citation shape as (e) above.
 {
   my $o = ollama_with(candidates_resp({ spelling => 'Kupferschiefer', category => 'translation', rationale => 'x' }),
-                       content_resp(), judgment_resp());
+                       content_resp(), judgment_resp(), same_unit_resp());
   my $r = process_name(%base_row, name => 'Copper Shale', ollama => $o, siblings => [],
     hits_for => sub { $_[0] eq 'Kupferschiefer Formation' ? ({ source => 's2', title => 'x', venue => 'v', year => 2020 }) : () });
   is($r->{raw_status}, 'additional_name');

@@ -161,12 +161,23 @@ sub _after_step1 {
       country_mismatch => $r1->{country_mismatch},
       sibling_ccs => $a{sibling_ccs} // [], ollama => $a{ollama});
 
-    return { %base, raw_status => 'wrong_country', countries => $wc->{countries}, hit => $wc->{hit} }
+    # rank_correction_candidate (2026-10-23 user finding -- a real gap, not a
+    # prior decision): the confirming hit's own stated rank, when it differs
+    # from this row's given rank, now rides along on BOTH outcomes below --
+    # previously computed by determine_wrong_country but then dropped here
+    # without ever reaching the final result. For 'valid' (cross_border_rescue)
+    # this needs no further change anywhere: StratGroupReconcile's existing
+    # 'valid' branch already applies rank_correction_candidate generically,
+    # for the ordinary given-country case -- reusing the same field name
+    # means this flows through for free.
+    return { %base, raw_status => 'wrong_country', countries => $wc->{countries}, hit => $wc->{hit},
+             rank_correction_candidate => $wc->{rank_correction_candidate} }
       if $wc->{status} eq 'wrong_country';
     # A legitimate cross-border concept group (Section 11 Q18): this row gets
     # the same group-based "assume valid" rescue Step 2b uses for thin-
     # literature spelling siblings, not a Wrong Country flag.
-    return { %base, raw_status => 'valid', cross_border_rescue => $wc->{matched_country}, hit => $wc->{hit} }
+    return { %base, raw_status => 'valid', cross_border_rescue => $wc->{matched_country}, hit => $wc->{hit},
+             rank_correction_candidate => $wc->{rank_correction_candidate} }
       if $wc->{status} eq 'cross_border_rescue';
     # 'homonym' or 'none': falls through to Step 2 below.
   }

@@ -7,7 +7,7 @@ use StratIntervalDB;
 use StratAgeTool;
 use StratOllama;
 use StratStep2 qw(is_rocktype_variant is_adjectival_variant deterministic_candidates
-                   generate_llm_candidates verify_step2);
+                   generate_llm_candidates judge_same_unit_hit verify_step2);
 
 my $db = StratIntervalDB->new(rows => [
   { interval_name => 'Campanian',     bottom_age => 83.6, top_age => 72.2, scale_no => 1 },
@@ -38,6 +38,8 @@ sub judgment_resp {
 }
 sub candidates_resp { my (@c) = @_; content_resp(JSON::PP::encode_json({ candidates => \@c })) }
 sub pick_resp { my ($spelling) = @_; content_resp(JSON::PP::encode_json({ chosen_spelling => $spelling, reasoning => 'x' })) }
+sub same_unit_resp { my (%f) = @_;
+  content_resp(JSON::PP::encode_json({ same_unit => JSON::PP::true, reasoning => 'x', %f })) }
 
 my %base_ctx = (name => 'Foo Formation', cc => 'FR', bottom => 90, top => 60,
                 country_name => 'France', country_terms => ['France'], rank_full => 'Formation',
@@ -107,6 +109,29 @@ my %base_ctx = (name => 'Foo Formation', cc => 'FR', bottom => 90, top => 60,
   ($o) = ollama_with(candidates_resp({ spelling => 'Foo', category => 'typo', rationale => 'x' }));
   @c = generate_llm_candidates($o, name => 'Foo', country_name => 'France', rank_full => 'Formation');
   is_deeply(\@c, [], 'a candidate identical to the original name is filtered out');
+}
+
+# --- judge_same_unit_hit ------------------------------------------------------
+# (2026-10-23 user decision: grounded same-unit verification for an
+# LLM-generated candidate that independently confirms via search -- see its
+# own doc comment in StratStep2.pm for the real false positives this fixes.)
+{
+  my $hit = { title => 'The Merksplas Formation of northern Belgium', venue => 'v', year => 2020 };
+  my ($o) = ollama_with(same_unit_resp(same_unit => JSON::PP::true, reasoning => 'stated synonym in the hit'));
+  my $j = judge_same_unit_hit($o, 'Merksem', 'Merksplas', 'translation', $hit,
+    rank_full => 'Formation', country_name => 'Belgium', bottom => 5, top => 2);
+  is($j->{same_unit}, 1);
+  ok(!$j->{pipeline_error});
+
+  ($o) = ollama_with(same_unit_resp(same_unit => JSON::PP::false, reasoning => 'different formation, no connection stated'));
+  $j = judge_same_unit_hit($o, 'Merksem', 'Merksplas', 'translation', $hit,
+    rank_full => 'Formation', country_name => 'Belgium', bottom => 5, top => 2);
+  is($j->{same_unit}, 0);
+
+  ($o) = ollama_with(content_resp('nope'), content_resp('still nope'), content_resp('nope again'));
+  $j = judge_same_unit_hit($o, 'Foo', 'Bar', 'word_level', $hit,
+    rank_full => 'Formation', country_name => 'France', bottom => 1, top => 1);
+  ok($j->{pipeline_error}, 'malformed on every attempt -> pipeline_error, not a silent guess');
 }
 
 # --- verify_step2 -------------------------------------------------------------
@@ -267,10 +292,11 @@ my %base_ctx = (name => 'Foo Formation', cc => 'FR', bottom => 90, top => 60,
 }
 
 # (d) deterministic candidates find nothing -> LLM-generated candidate succeeds
+# (and passes the grounded same-unit check below -- see (d7) for it saying no)
 {
   my ($o) = ollama_with(
     candidates_resp({ spelling => 'Foo Baz', category => 'typo', rationale => 'x' }),
-    content_resp(), judgment_resp(),
+    content_resp(), judgment_resp(), same_unit_resp(),
   );
   my $r = verify_step2(%base_ctx, name => 'Foo Bar', ollama => $o,
     siblings => [],
@@ -303,7 +329,7 @@ my %base_ctx = (name => 'Foo Formation', cc => 'FR', bottom => 90, top => 60,
 # Jeurs" / "Jeurs de Falun"), not evidence of a different unit.
 {
   my ($o) = ollama_with(candidates_resp({ spelling => 'Bar Foo', category => 'word_level', rationale => 'x' }),
-                         content_resp(), judgment_resp());
+                         content_resp(), judgment_resp(), same_unit_resp());
   my $r = verify_step2(%base_ctx, name => 'Foo Bar', ollama => $o,
     siblings => [],
     hits_for => sub { $_[0] eq 'Bar Foo Formation' ? ({ source => 's2', title => 'x', venue => 'v', year => 2020 }) : () });
@@ -339,7 +365,7 @@ my %base_ctx = (name => 'Foo Formation', cc => 'FR', bottom => 90, top => 60,
 # status, not 'misspelling'.
 {
   my ($o) = ollama_with(candidates_resp({ spelling => 'Kupferschiefer', category => 'translation', rationale => 'x' }),
-                         content_resp(), judgment_resp());
+                         content_resp(), judgment_resp(), same_unit_resp());
   my $r = verify_step2(%base_ctx, name => 'Copper Shale', ollama => $o,
     siblings => [],
     hits_for => sub { $_[0] eq 'Kupferschiefer Formation' ? ({ source => 's2', title => 'x', venue => 'v', year => 2020 }) : () });
@@ -370,12 +396,44 @@ my %base_ctx = (name => 'Foo Formation', cc => 'FR', bottom => 90, top => 60,
 # edit.
 {
   my ($o) = ollama_with(candidates_resp({ spelling => 'Belemnitenschichten', category => 'translation', rationale => 'x' }),
-                         content_resp(), judgment_resp());
+                         content_resp(), judgment_resp(), same_unit_resp());
   my $r = verify_step2(%base_ctx, name => 'Belemniten-Schichten', ollama => $o,
     siblings => [],
     hits_for => sub { $_[0] eq 'Belemnitenschichten Formation' ? ({ source => 's2', title => 'x', venue => 'v', year => 2020 }) : () });
   is($r->{status}, 'additional_name', 'a close-spelled but "translation"-labeled candidate still gets additional_name');
   is($r->{target}, 'Belemnitenschichten');
+}
+
+# (d7) a "translation" candidate that independently confirms as SOME real
+# unit, but the grounded same-unit check says it's NOT actually the same
+# unit as the original -- rejected, falls through to unresolved, not
+# accepted as a false-positive additional_name. Real examples that
+# motivated this (2026-10-23, a Belgium/Netherlands sample run): #3226
+# "Burnotien" -> "Tournai" (an age term's type locality, not this
+# formation); #15118 "Merksem" -> "Merksplas" (two different, unrelated
+# real Belgian formations that only share a prefix).
+{
+  my ($o) = ollama_with(candidates_resp({ spelling => 'Merksplas', category => 'translation', rationale => 'x' }),
+                         content_resp(), judgment_resp(),
+                         same_unit_resp(same_unit => JSON::PP::false, reasoning => 'different, unrelated formation'));
+  my $r = verify_step2(%base_ctx, name => 'Merksem', ollama => $o,
+    siblings => [],
+    hits_for => sub { $_[0] eq 'Merksplas Formation' ? ({ source => 's2', title => 'x', venue => 'v', year => 2020 }) : () });
+  is($r->{status}, 'unresolved',
+    'a real but DIFFERENT unit is rejected by the grounded same-unit check, not accepted as additional_name');
+}
+
+# (d8) the same-unit judgment itself malformed on every attempt ->
+# pipeline_error treated the same as same_unit=>false -- this candidate
+# just doesn't count, never a reason to fail the whole row.
+{
+  my ($o) = ollama_with(candidates_resp({ spelling => 'Kupferschiefer', category => 'translation', rationale => 'x' }),
+                         content_resp(), judgment_resp(),
+                         content_resp('nope'), content_resp('still nope'), content_resp('nope again'));
+  my $r = verify_step2(%base_ctx, name => 'Copper Shale', ollama => $o,
+    siblings => [],
+    hits_for => sub { $_[0] eq 'Kupferschiefer Formation' ? ({ source => 's2', title => 'x', venue => 'v', year => 2020 }) : () });
+  is($r->{status}, 'unresolved', 'a malformed same-unit judgment is treated as a rejection, not a crash');
 }
 
 # (e) two siblings both confirm -> LLM tie-break picks one

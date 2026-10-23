@@ -566,6 +566,77 @@ connections) both up. No remaining environment blockers for Phase 3's LLM/DB orc
   real call site -- keeping it would have left it silently unreachable dead code rather than
   genuinely being superseded. Live-verified against the real GPU backend: #9242 now classifies
   as Additional name.
+  **Grounded same-unit verification added for every LLM-generated candidate
+  (2026-10-23 user decision, real false positives from a Belgium/Netherlands sample run of
+  265 concept groups/386 names):** confirming an LLM-generated candidate spelling via search
+  only proves it names SOME real, searchable unit -- it never actually checked that this is
+  the SAME unit as the original name. Three real rows exposed the gap: `#3226 "Burnotien"`
+  (a Devonian formation) confirmed against `"Tournai"` (just the Tournaisian stage's type
+  locality -- an age term, not this formation); `#9532 "Hendrik"` (a Netherlands Group)
+  confirmed against `"Namurian"` (a Carboniferous chronostratigraphic stage, not a
+  lithostratigraphic unit at all, via an unrelated Spanish paper); `#15118 "Merksem"`
+  confirmed against `"Merksplas"` (two different, real, unrelated Belgian Pliocene
+  formations sharing only a "Merks-" prefix). All three were proposed under the
+  "translation" category specifically because that's the only category exempt from
+  `_plausible_misspelling`'s edit-distance gate -- the model's own generation-time
+  `rationale` field (part of `$CANDIDATES_SCHEMA` since this category was introduced, but
+  never actually inspected or verified against anything) was evidently not a reliable
+  safeguard on its own. Fixed with a new `judge_same_unit_hit($ollama, $name, $candidate,
+  $category, $hit, rank_full=>, country_name=>, bottom=>, top=>)`, the same architecture as
+  `StratWrongCountry::judge_wrong_country_hit`'s `same_unit` judgment -- a dedicated,
+  format-constrained LLM call grounded in the ACTUAL confirming hit's title/venue/year
+  (not the model's earlier, unverified guess), explicitly asking it to state concretely what
+  connects the two names as the same unit, warning that a rationale which only restates how
+  similar the names sound is not a real connection. Deliberately applied to EVERY
+  LLM-generated category in `verify_step2`'s candidate loop (typo/diacritic/word_level too,
+  not just translation) -- an orthographically-close candidate that passes the plausibility
+  gate can still turn out to be a different, real, merely-similar-looking unit, the same risk
+  class the gate targets, just the residual slice edit distance alone can't catch. A
+  `pipeline_error` from this judgment (malformed on every retry) is treated exactly like
+  `same_unit=>false` at its one call site -- this candidate simply isn't counted as
+  confirming evidence, never a reason to fail the whole row, the same "one source's own
+  failure isn't the row's failure" spirit `_plausible_misspelling` already uses. Siblings and
+  the deterministic generic-typo/positional-modifier sources are NOT covered by this gate --
+  same existing exemption as `_plausible_misspelling` (PBDB-curated siblings and
+  already-known-safe substitutions, not free-form LLM guesses).
+  **Two more real prompt-tuning rounds, both caught live against the real GPU backend before
+  landing (2026-10-23), not just unit-test mocks:** the FIRST version of `_same_unit_prompt`
+  only gave the model the hit's title/venue/year (no excerpt text) and asked it to "state
+  concretely what connects them" -- tested live against the exact Merksem/Merksplas scenario
+  and it still answered `same_unit=>true`, inventing an unsupported narrative ("Merksem
+  appears to be a misspelling or confusion with Merksplas... both being municipalities in
+  Antwerp province") with no actual textual evidence, since none had been given to it at all.
+  The SECOND version added the hit's excerpt text and demanded the excerpt itself explicitly
+  state an equivalence ("also known as", a synonym list, etc.) -- this correctly rejected
+  Merksem/Merksplas, but tested live against the two real confirmed translations
+  (Kupferschiefer/Copper Shale, Belemnitenschichten/Belemniten-Schichten) and wrongly
+  rejected BOTH of them too: literature essentially never bothers stating the obvious fact
+  that a German compound word is also known in English, or that a hyphenated and joined
+  spelling of the identical word are "the same" -- demanding literal stated-equivalence text
+  makes the bar impossible for genuine translations to pass, defeating the whole feature.
+  **Final, live-verified version (5/5 real cases correct):** reframed the question away from
+  "does the hit say so" and onto "is this a genuine NAME relationship" -- explicitly defines
+  what counts (a direct translation, a hyphenation/joining variant of the identical compound
+  word, an archaic-vs-modern spelling of the identical place name, the noun-vs-adjectival/
+  genitive form of the identical root) versus what doesn't (two different real things that
+  merely share a prefix/substring/theme -- spelled out using Merksem/Merksplas by name as the
+  negative example; a chronostratigraphic age/stage term standing in for a lithostratigraphic
+  unit -- Namurian/Tournaisian by name; a type-locality/nearby place name merely geologically
+  associated with the area -- Tournai by name), with the excerpt treated as supporting
+  context (strong positive if it states a synonym; strong negative if it lists the candidate
+  as one of several OTHER, clearly distinct named units) rather than a strict requirement
+  either way. Live-verified against the real GPU backend on all five real motivating cases at
+  once: the three false positives (#3226 Burnotien/Tournai, #9532 Hendrik/Namurian, #15118
+  Merksem/Merksplas) all correctly return `same_unit=>false` with grounded reasoning citing
+  the specific reason (age term vs. formation, type locality, two distinct real towns); the
+  two genuine translations (Kupferschiefer/Copper Shale, Belemnitenschichten/Belemniten-
+  Schichten) both correctly return `same_unit=>true`. (A separate live `--retry-range` rerun
+  of the three original rows against the full pipeline did NOT re-exercise this exact
+  scenario -- model non-determinism meant the retry's own candidate generation simply didn't
+  re-propose "Tournai"/"Namurian"/"Merksplas" this time, so none of that retry's candidates
+  even reached the gate; the direct `judge_same_unit_hit` calls above, run against the exact
+  real hit text from the original false positives, are the actual live confirmation that the
+  fix works.)
 - `StratWrongCountry` — Wrong Country determination (Section 2/Q18-19), consuming
   `verify_step1`'s `country_mismatch` list (now carries `age_tier`/`rank_stated_in_hit` per
   entry too, added for this). `cross_border_rescue` is the deterministic, no-LLM check first:
@@ -602,6 +673,36 @@ connections) both up. No remaining environment blockers for Phase 3's LLM/DB orc
   hit, the first one -- "one hit is enough," same citation spirit as everywhere else in this
   pipeline) -- purely for `StratOutput`'s `bibliographic_reference` column
   (`StratGroupReconcile`'s "whenever possible" decision below), never used to decide anything.
+  **A hit confirmed in a neighboring country at a DIFFERENT rank used to produce no rank
+  signal at all (2026-10-23 user finding, a real gap, not a prior decision):** `verify_step1`'s
+  `country_mismatch` entries already captured the mismatched hit's own `rank_stated_in_hit`
+  (added 2026-10-06, per the note above -- "added for this"), but nothing downstream ever
+  actually read it for anything but descriptive context inside `judge_wrong_country_hit`'s own
+  prompt (`"stated rank: Member"` vs. `"rank not stated"`, there only to help the model's
+  `same_unit` judgment) -- it was never compared against the row's own given rank, and never
+  surfaced in the final output either way. A row confirmed via `cross_border_rescue` or
+  `wrong_country` whose confirming hit stated a different rank than given therefore came out
+  as a plain Valid or Wrong country with no rank correction at all, even though the identical
+  single-hit evidence would have produced a `rank_correction_candidate` had the country
+  matched instead (`StratStep1::verify_step1`'s 'given'-country branch). Fixed with a new
+  `_rank_correction($rank_full, $stated)` helper (same "one hit's explicit, differing rank
+  statement is a signal worth surfacing" spirit as `verify_step1`'s own
+  `rank_correction_candidate`) -- `determine_wrong_country` now returns
+  `rank_correction_candidate` on BOTH success results, deliberately derived from the exact
+  SAME entry that already backs `hit` (not independently chosen), so the rank signal and the
+  citation always trace back to one piece of evidence. `StratPipeline::_after_step1` threads
+  this onto both raw results (`raw_status => 'valid'` for `cross_border_rescue`, `raw_status =>
+  'wrong_country'`); reusing the EXISTING `rank_correction_candidate` field name/shape meant
+  `StratGroupReconcile`'s `'valid'` branch needed no change at all to pick up a cross-border
+  rescue's rank correction -- only the `'wrong_country'` branch needed a new line
+  (`final_corrected_rank = rank_correction_candidate`, same as `'valid'`) since Wrong Country
+  previously never looked at rank at all. Pure data-plumbing, no LLM prompt involved, so
+  verified via unit tests (now 623 passing) rather than a live GPU-backend check -- nothing in
+  this fix depends on model behavior. Re-ran the one real Wrong Country row from the
+  Belgium/Netherlands sample (`#17493 "Ourthe"`, Netherlands -> confirmed Belgium) live after
+  the fix: unchanged (`corrected_rank` still blank) -- confirms no regression, and that this
+  particular confirming hit simply never stated a rank at all, so correctly produces no
+  spurious correction.
 - `GeologicalNeighbors` — vendored from a different project (its own file header has the full
   authorship/methodology notes), not modified except adding the project's byline convention.
   `%neighbor{$a}{$b}` is true iff two real ISO 3166-1 alpha-2 codes share a land border, or a

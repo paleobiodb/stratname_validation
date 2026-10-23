@@ -22,8 +22,14 @@ package StratStep2;
 #      candidates than anything the LLM would invent").
 #   2. Only if no sibling confirmed: deterministic (LLM-free) candidates --
 #      StratLang's known generic-typo table and positional-modifier stripping --
-#      then LLM-generated candidates (typo, diacritic, word-level) for whatever
-#      those two mechanical sources don't cover.
+#      then LLM-generated candidates (typo, diacritic, word-level, translation)
+#      for whatever those two mechanical sources don't cover. Every LLM-generated
+#      candidate that independently confirms via search still has to pass a
+#      grounded same-unit check (judge_same_unit_hit, below) before being
+#      accepted -- confirming that the candidate spelling is SOME real,
+#      searchable unit doesn't prove it's the SAME unit as the original name
+#      (2026-10-23 user decision; see judge_same_unit_hit's own doc comment
+#      for the real false positives that motivated it).
 use strict; use warnings;
 use JSON::PP;
 use Text::Levenshtein::Damerau qw(edistance);
@@ -33,7 +39,8 @@ use StratStep1 qw(verify_step1);
 use StratSearch qw(hits_for_candidate);
 use Exporter 'import';
 our @EXPORT_OK = qw(is_root_plus_rocktype is_adjectival_variant
-                     is_rocktype_variant deterministic_candidates generate_llm_candidates verify_step2);
+                     is_rocktype_variant deterministic_candidates generate_llm_candidates
+                     judge_same_unit_hit verify_step2);
 
 # is_root_plus_rocktype($name, $root, \@suffix_classes) -> true if $name is
 # exactly $root plus one trailing generic rock-type/unit word from
@@ -454,6 +461,108 @@ sub _try_candidate {
   );
 }
 
+my $SAME_UNIT_SCHEMA = {
+  type       => 'object',
+  properties => { same_unit => { type => 'boolean' }, reasoning => { type => 'string' } },
+  required   => [qw(same_unit reasoning)],
+};
+
+sub _same_unit_prompt {
+  my ($name, $candidate, $category, $hit, %c) = @_;
+  my $excerpt = length($hit->{text} // '') ? "\nExcerpt: \"$hit->{text}\"" : '';
+  return
+    "The stratigraphic unit originally given as \"$name\" (given rank: " . ($c{rank_full} // 'unknown')
+  . ", given country: $c{country_name}, given age: $c{bottom}-$c{top} Ma) did not itself turn up "
+  . "in a literature search. A candidate rendering, \"$candidate\" (proposed as a \"$category\" "
+  . "correction), DID confirm -- via this hit: \"$hit->{title}\" ($hit->{venue}, $hit->{year})."
+  . "$excerpt\n\n"
+  . "Decide: is \"$candidate\" genuinely the SAME real-world stratigraphic unit as \"$name\", just "
+  . "under a different spelling/rendering/name -- or is it a DIFFERENT, merely similar-looking or "
+  . "nearby real thing?\n\n"
+  . "A genuine same-unit relationship is a NAME relationship: a direct translation into another "
+  . "language, the same compound word joined vs. hyphenated, an archaic vs. modern spelling of the "
+  . "identical place name, a typo/dropped-or-doubled-letter/wrong-accent correction, or the noun "
+  . "vs. adjectival/genitive grammatical form of the IDENTICAL root word (e.g. \"Honsel\"/"
+  . "\"Honseler\", \"Aachen\"/\"Aachenian\"). It is NOT: two different, independently-existing real "
+  . "things that merely share a prefix, substring, or general theme (e.g. \"Merksem\" and "
+  . "\"Merksplas\" are two separate, real Belgian towns, not grammatical forms of one root word, "
+  . "even though they share \"Merks-\"); a chronostratigraphic age/stage name standing in for a "
+  . "lithostratigraphic rock-unit name (e.g. \"Namurian\"/\"Tournaisian\" are time periods, not "
+  . "formation names, however plausible they sound in the right place/age); or a type-locality/"
+  . "nearby place name that's merely geologically associated with the same area (e.g. the city "
+  . "\"Tournai\" vs. a formation called \"Burnotien\"). Being independently confirmable as some "
+  . "real, plausible-sounding thing in roughly the right place/time is NOT evidence it's the SAME "
+  . "unit -- a distinct real neighbor satisfies that just as well as a genuine renaming would.\n\n"
+  . "The excerpt is supporting context, not a strict requirement: if it explicitly states a "
+  . "synonym/alternate-name/translation relationship, that's strong confirming evidence; if it "
+  . "instead lists \"$candidate\" alongside several OTHER, clearly distinct named units (as one "
+  . "entry in a list, not called out as the same thing as anything else), that's a strong sign "
+  . "they're separate, not the same unit. Decide primarily on whether \"$candidate\" and \"$name\" "
+  . "are recognizably the SAME name under the kinds of variation described above -- using your own "
+  . "specific knowledge of the languages/literature involved, not just how the excerpt happens to "
+  . "be worded. State concretely in \"reasoning\" what kind of name relationship (if any) connects "
+  . "them; a rationale that only argues general plausibility or geographic/thematic proximity, "
+  . "without a genuine name relationship, is not a real connection and must get false.\n\n"
+  . 'Respond with ONLY a JSON object: {"same_unit":true|false,"reasoning":"..."}.';
+}
+
+# Same rationale and value as StratStep1::$MAX_JUDGMENT_ATTEMPTS/
+# StratWrongCountry::$MAX_LLM_ATTEMPTS (kept as a separate constant per
+# module, not shared state).
+my $SAME_UNIT_MAX_ATTEMPTS = 3;
+
+# judge_same_unit_hit($ollama, $name, $candidate, $category, $hit, %c) ->
+#   { same_unit => bool, reasoning => string } | { pipeline_error => ... }
+# Grounded same-unit verification for an LLM-GENERATED candidate that has
+# just independently confirmed via search (2026-10-23 user decision, a real
+# Belgium/Netherlands sample run): confirming that SOME hit exists for the
+# candidate spelling only proves the candidate names a real, searchable
+# unit -- it says nothing about whether that's the SAME unit as the
+# original name. Three real false positives exposed this: #3226 "Burnotien"
+# (a Devonian formation) -> "Tournai" (the Tournaisian stage's type
+# locality -- an age term, not this formation); #9532 "Hendrik" (a
+# Netherlands Group) -> "Namurian" (a Carboniferous chronostratigraphic
+# stage, not a lithostratigraphic unit at all, confirmed via an unrelated
+# Spanish paper); #15118 "Merksem" -> "Merksplas" (two different, real,
+# unrelated Belgian Pliocene formations that only share a "Merks-" prefix).
+# All three were proposed under the "translation" category specifically
+# because that's the only category exempt from `_plausible_misspelling`'s
+# edit-distance gate -- the model's own generation-time `rationale` field
+# (never previously inspected or verified against anything) was evidently
+# not a reliable safeguard on its own. This is the same architecture as
+# StratWrongCountry::judge_wrong_country_hit's `same_unit` judgment,
+# grounded in the ACTUAL confirming hit rather than asking the model to
+# merely restate its earlier, unverified guess -- deliberately applied to
+# EVERY LLM-generated category here (typo/diacritic/word_level too, not
+# just translation), since an orthographically-close candidate that passes
+# the plausibility gate can still turn out to be a different, real,
+# merely-similar-looking unit (the same class of risk the gate was built
+# for, just the residual slice it can't catch by edit distance alone).
+# Up to $SAME_UNIT_MAX_ATTEMPTS - 1 corrective retries on malformed output;
+# a pipeline_error here is treated exactly like same_unit=>false by the one
+# caller (verify_step2 below) -- this candidate simply isn't counted as
+# confirming evidence, falling through to whatever other candidate/source
+# is left, never a reason to fail the whole row (the same "a single
+# candidate's own failure isn't the row's failure" spirit as
+# _plausible_misspelling silently dropping an implausible guess).
+sub judge_same_unit_hit {
+  my ($ollama, $name, $candidate, $category, $hit, %c) = @_;
+  my @msgs = ({ role => 'user', content => _same_unit_prompt($name, $candidate, $category, $hit, %c) });
+  for my $attempt (1 .. $SAME_UNIT_MAX_ATTEMPTS) {
+    my $resp = eval { $ollama->chat(\@msgs, undef, format => $SAME_UNIT_SCHEMA) };
+    unless ($@) {
+      # Plain decode, not ->utf8 -- see StratStep1::_final_judgment for why.
+      my $data = eval { JSON::PP->new->decode($resp->{message}{content} // '') };
+      if ($data && exists $data->{same_unit}) {
+        return { same_unit => ($data->{same_unit} ? 1 : 0), reasoning => $data->{reasoning} // '' };
+      }
+    }
+    push @msgs, { role => 'user', content =>
+      'Respond again with ONLY a JSON object: {"same_unit":true|false,"reasoning":"..."}.' };
+  }
+  return { pipeline_error => "malformed same_unit judgment after $SAME_UNIT_MAX_ATTEMPTS attempts" };
+}
+
 # verify_step2(name, cc, bottom, top, country_name, country_terms, rank_full,
 #   rank_mode, ollama, tools, db, s2_http, xdd_http,
 #   siblings => [ { name => ..., confirmed => bool }, ... ],
@@ -579,8 +688,18 @@ sub verify_step2 {
       # the original, so this gate would wrongly reject every one).
       next unless $c->{category} eq 'translation' || _plausible_misspelling($a{name}, $c->{spelling});
       my $r = _try_candidate($c->{spelling}, %ctx);
-      push @confirmed, { spelling => $c->{spelling}, source => $c->{category}, result => $r }
-        if $r->{status} eq 'valid';
+      next unless $r->{status} eq 'valid';
+      # Grounded same-unit verification (2026-10-23 user decision) -- see
+      # judge_same_unit_hit's own doc comment above for the real false
+      # positives (Burnotien/Tournai, Hendrik/Namurian, Merksem/Merksplas)
+      # that motivated this. A pipeline_error here or an explicit
+      # same_unit=>false just drops this one candidate, same as a failed
+      # plausibility check -- never a reason to fail the whole row.
+      my $j = judge_same_unit_hit($a{ollama}, $a{name}, $c->{spelling}, $c->{category}, $r->{hit},
+        rank_full => $a{rank_full}, country_name => $a{country_name}, bottom => $a{bottom}, top => $a{top});
+      next if $j->{pipeline_error} || !$j->{same_unit};
+      push @confirmed, { spelling => $c->{spelling}, source => $c->{category}, result => $r,
+                          same_unit_reasoning => $j->{reasoning} };
     }
   }
 
