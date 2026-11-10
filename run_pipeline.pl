@@ -70,6 +70,21 @@
 # Anthropic-API-compatible proxy. Passed straight through as `base_url` to
 # whichever backend's constructor; unset by default, so existing behavior is
 # unchanged unless this is given.
+#
+# --web-search-pass (2026-11-09 user decision) is a final pass, separate from
+# the main run/--retry-* modes above: for every name already classified
+# "Not found" in the EXISTING --out file (confirmed in neither Semantic
+# Scholar nor xDD), try one more targeted general web search via Brave
+# Search (StratWebSearch/StratSources::brave_search; needs BRAVE_API_KEY)
+# before giving up on it for good. Updates just those rows' classification
+# (to "Valid", with a citation) in place when a hit confirms the name --
+# everything else in --out, including row order and every other row, is
+# left untouched. Needs BRAVE_API_KEY set and --out to already exist.
+# Mutually exclusive with --retry-errors/--retry-range (this pass has its
+# own, simpler "recompute the target set fresh from --out every time"
+# resumability, the same spirit as --retry-errors). Honors --rows-file for
+# the original row data (bottom/top ages, country, rank) the same way the
+# main run does, since --out alone doesn't carry that.
 use strict;
 use warnings;
 use utf8;
@@ -81,11 +96,14 @@ use StratIntervalDB;
 use StratOllama;
 use StratClaude;
 use StratAgeTool;
-use StratSources qw(s2_client xdd_client);
+use StratRank;
+use StratCountry;
+use StratSources qw(s2_client xdd_client brave_client);
 use StratPipeline qw(run_group);
 use StratGroupReconcile qw(reconcile_group);
-use StratOutput qw(open_writer write_group load_checkpoint save_checkpoint
-                    pipeline_error_groups purge_group);
+use StratWebSearch qw(process_not_found);
+use StratOutput qw(open_writer write_group format_reference load_checkpoint save_checkpoint
+                    pipeline_error_groups purge_group not_found_rows update_rows);
 use StratPositionalModifier qw(load_exceptions save_exceptions);
 use StratLang qw(suffix_classes);
 
@@ -111,6 +129,8 @@ my $retry_errors;
 my $retry_range;
 my $api_url;
 my ($rows_file, $interval_file);
+my $web_search_pass;
+my $web_search_limit = 8;
 
 GetOptions(
   'out=s'                => \$out,
@@ -129,13 +149,19 @@ GetOptions(
   'retry-range=s'        => \$retry_range,
   'rows-file=s'          => \$rows_file,
   'interval-file=s'      => \$interval_file,
+  'web-search-pass'      => \$web_search_pass,
+  'web-search-limit=i'   => \$web_search_limit,
 ) or die "usage: $0 [--out file.csv] [--checkpoint file] [--exceptions file] "
        . "[--model NAME] [--limit N] [--progress-every N] "
        . "[--sample-per-country N] [--sample-file file.json] "
        . "[--llm-backend ollama|claude] [--api-url URL] "
        . "[--price-input \$/MTok] [--price-output \$/MTok] "
        . "[--retry-errors] [--retry-range MIN:MAX] "
-       . "[--rows-file file.json] [--interval-file file.json]\n";
+       . "[--rows-file file.json] [--interval-file file.json] "
+       . "[--web-search-pass] [--web-search-limit N]\n";
+
+die "--web-search-pass is mutually exclusive with --retry-errors/--retry-range\n"
+  if $web_search_pass && ($retry_errors || defined $retry_range);
 
 die "--llm-backend must be 'ollama' or 'claude', got '$llm_backend'\n"
   unless $llm_backend eq 'ollama' || $llm_backend eq 'claude';
@@ -162,6 +188,63 @@ sub _load_json_file {
   open my $fh, '<:raw', $path or die "can't read $path: $!\n";
   local $/; my $json = <$fh>; close $fh;
   return JSON::PP::decode_json($json);
+}
+
+if ($web_search_pass) {
+  die "--web-search-pass needs --out ($out) to already exist\n" unless -e $out;
+  my @stratns = not_found_rows($out);
+  unless (@stratns) {
+    print STDERR "No 'Not found' rows found in $out -- nothing to web-search.\n";
+    exit 0;
+  }
+  print STDERR scalar(@stratns) . " 'Not found' name(s) will be tried via Brave Search: "
+    . join(',', @stratns) . "\n";
+
+  my @rows;
+  if ($rows_file) {
+    my $all_rows = _load_json_file($rows_file);
+    my %want = map { $_ => 1 } @stratns;
+    @rows = grep { $want{ $_->{stratn_no} } } @$all_rows;
+  } else {
+    @rows = StratReader->new(stratn_nos => \@stratns)->rows;
+  }
+
+  my $db = $interval_file ? StratIntervalDB->new(rows => _load_json_file($interval_file)) : StratIntervalDB->new;
+  my %backend_opts = (model => $model);
+  $backend_opts{base_url} = $api_url if defined $api_url;
+  my $ollama = $llm_backend eq 'claude' ? StratClaude->new(%backend_opts) : StratOllama->new(%backend_opts);
+  my $tools  = StratAgeTool::register_on($ollama, $db);
+  my $brave  = brave_client(min_interval => 1);
+
+  my %updates;
+  my ($n, $n_confirmed) = (0, 0);
+  for my $row (@rows) {
+    my $rank_full = StratRank::rank_name($row->{rank});
+    my $country   = StratCountry::country_info($row->{cc});
+    my @terms     = StratCountry::country_terms($row->{cc});
+    my $r = process_not_found(
+      http => $brave, limit => $web_search_limit,
+      stratn_no => $row->{stratn_no}, name => $row->{name}, rank_full => $rank_full,
+      country_name => ($country ? $country->{name} : $row->{cc}), country_terms => \@terms,
+      bottom => $row->{early_age}, top => $row->{late_age},
+      ollama => $ollama, tools => $tools, db => $db,
+    );
+    if ($r->{status} eq 'valid') {
+      $updates{ $row->{stratn_no} } = {
+        classification          => 'Valid',
+        age_suspect             => ($r->{age_suspect} ? 1 : 0),
+        corrected_rank          => ($r->{rank_correction_candidate} // ''),
+        bibliographic_reference => format_reference($r->{hit}),
+      };
+      $n_confirmed++;
+    }
+    $n++;
+    print STDERR "webpass stratn_no=$row->{stratn_no} name=\"$row->{name}\" -> $r->{status}\n"
+      if $n % $progress_every == 0;
+  }
+  update_rows($out, \%updates);
+  print STDERR "Done. $n name(s) tried via Brave Search, $n_confirmed newly confirmed Valid. Output: $out\n";
+  exit 0;
 }
 
 my $reader;

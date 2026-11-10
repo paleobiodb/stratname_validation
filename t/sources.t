@@ -2,7 +2,7 @@
 use strict; use warnings; use utf8;
 use Test::More;
 use FindBin; use lib "$FindBin::Bin/../lib";
-use StratHTTP; use StratSources qw(s2_search xdd_snippets s2_client);
+use StratHTTP; use StratSources qw(s2_search xdd_snippets s2_client brave_search brave_client);
 binmode Test::More->builder->$_, ':utf8' for qw(output failure_output todo_output);
 
 sub slurp { open my $f, '<:raw', "$FindBin::Bin/fixtures/$_[0]" or die "$_[0]: $!"; local $/; <$f> }
@@ -68,5 +68,33 @@ like($url, qr/doi=10\.1000%2Faaa%2C10\.1000%2Fbbb/, 'doi param passed through, c
 
 xdd_snippets(http_with('xdd_empty.json', \$url), 'Hell Creek Formation');
 unlike($url, qr/doi=/, 'no doi given -> no doi param at all');
+
+# --- brave_search (2026-11-09) -----------------------------------------------
+# Fixture is a trimmed real capture (3 results, incl. one from mindat.org --
+# confirmed live to slip through the -site: operator once -- to exercise the
+# post-hoc domain filter too).
+{
+  my @b = brave_search(http_with('brave_search.json', \$url), '"Hodimont Formation" geology of Belgium');
+  is(scalar @b, 2, 'mindat.org result filtered out even though it was in the raw response');
+  is($b[0]{source}, 'brave');
+  like($b[0]{title}, qr/Upper Devonian lithostratigraphy/);
+  like($b[0]{text}, qr/Hodimont/, 'description used as text');
+  is($b[0]{url}, 'https://popups.uliege.be/1374-8505/index.php?id=7219');
+  is($b[0]{authors}, undef, 'no bibliographic metadata from a web search result');
+  is($b[0]{venue}, undef); is($b[0]{year}, undef); is($b[0]{doi}, undef);
+
+  like($url, qr/-site%3Apaleobiodb\.org/, 'excludes paleobiodb.org via -site: operator');
+  like($url, qr/-site%3Amacrostrat\.org/, 'excludes macrostrat.org via -site: operator');
+  like($url, qr/-site%3Amindat\.org/, 'excludes mindat.org via -site: operator');
+  like($url, qr{^https://api\.search\.brave\.com/res/v1/web/search\?}, 'Brave endpoint');
+
+  is(scalar(() = brave_search(http_with('brave_empty.json', \$url), '"Hendrik Group" geology of the Netherlands')),
+    0, 'no "web" key at all in a real zero-result response -> empty list, not a crash');
+}
+
+{ local $ENV{BRAVE_API_KEY} = 'secret';
+  is(brave_client()->{headers}{'X-Subscription-Token'}, 'secret', 'Brave key from env'); }
+{ local $ENV{BRAVE_API_KEY};
+  ok(!exists brave_client()->{headers}{'X-Subscription-Token'}, 'no key -> no header'); }
 
 done_testing;

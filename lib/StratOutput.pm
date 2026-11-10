@@ -9,7 +9,7 @@ use strict; use warnings;
 use Text::CSV;
 use Exporter 'import';
 our @EXPORT_OK = qw(open_writer write_group format_reference load_checkpoint save_checkpoint
-                     pipeline_error_groups purge_group);
+                     pipeline_error_groups purge_group not_found_rows update_rows);
 
 # Output columns (Section 11 Q21: "at minimum stratn_no and name", the rest
 # "TBD" -- this is that decision): stratn_no/name mirror the input's own
@@ -124,6 +124,59 @@ sub purge_group {
   close $fh;
   open my $ofh, '>:encoding(UTF-8)', $path or die "can't write $path: $!\n";
   $csv->print($ofh, $_) for @keep;
+  close $ofh;
+}
+
+# not_found_rows($path) -> sorted list of distinct stratn_no with
+# classification='Not found' in an existing output CSV -- the target set for
+# run_pipeline.pl's --web-search-pass (2026-11-09 user decision): a final
+# pass trying one more search (Brave, via StratWebSearch) for exactly the
+# names that confirmed in neither Semantic Scholar nor xDD.
+sub not_found_rows {
+  my ($path) = @_;
+  my $csv = Text::CSV->new({ binary => 1 });
+  open my $fh, '<:encoding(UTF-8)', $path or die "can't read $path: $!\n";
+  my $header = $csv->getline($fh);
+  $csv->column_names(@$header);
+  my @stratns;
+  while (my $row = $csv->getline_hr($fh)) {
+    push @stratns, $row->{stratn_no} if ($row->{classification} // '') eq 'Not found';
+  }
+  close $fh;
+  return sort { $a <=> $b } @stratns;
+}
+
+# update_rows($path, \%updates) -- rewrites $path with each row whose
+# stratn_no is a key of %updates having those columns overwritten in place;
+# header, row order, and every other row/column are left untouched. Shape:
+# { $stratn_no => { classification => ..., bibliographic_reference => ..., ... } }
+# -- only the columns actually present in the inner hashref are changed.
+# Built for --web-search-pass (2026-11-09): unlike purge_group (whole-group
+# remove-then-reappend, for the retry modes' "reprocess the whole group
+# together" design), this updates individual already-finalized names in
+# place, scattered across many different groups, with no group
+# reconciliation to redo.
+sub update_rows {
+  my ($path, $updates) = @_;
+  return unless %$updates;
+  my $csv = Text::CSV->new({ binary => 1, eol => "\n" });
+  open my $fh, '<:encoding(UTF-8)', $path or die "can't read $path: $!\n";
+  my $header = $csv->getline($fh);
+  my %col_idx; @col_idx{@$header} = (0 .. $#$header);
+  my @rows = ($header);
+  while (my $row = $csv->getline($fh)) {
+    my $u = $updates->{ $row->[ $col_idx{stratn_no} ] };
+    if ($u) {
+      for my $col (keys %$u) {
+        die "update_rows: unknown column '$col'\n" unless exists $col_idx{$col};
+        $row->[ $col_idx{$col} ] = $u->{$col};
+      }
+    }
+    push @rows, $row;
+  }
+  close $fh;
+  open my $ofh, '>:encoding(UTF-8)', $path or die "can't write $path: $!\n";
+  $csv->print($ofh, $_) for @rows;
   close $ofh;
 }
 

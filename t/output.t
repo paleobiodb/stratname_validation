@@ -5,7 +5,7 @@ use FindBin; use lib "$FindBin::Bin/../lib";
 use File::Temp qw(tempfile tempdir);
 use Text::CSV;
 use StratOutput qw(open_writer write_group format_reference load_checkpoint save_checkpoint
-                    pipeline_error_groups purge_group);
+                    pipeline_error_groups purge_group not_found_rows update_rows);
 
 # --- format_reference ---------------------------------------------------------
 is(format_reference(undef), '', 'no hit -> empty string');
@@ -106,6 +106,49 @@ is(format_reference({}), '', 'no populated fields -> empty string');
   is(scalar(@rows), 2, 'purge_group removes only the target group\'s rows');
   is_deeply([sort map { $_->[4] } @rows], [6, 7], 'the other groups\' rows survive untouched');
   is_deeply([pipeline_error_groups($path)], [7], 'purged group no longer shows up as an error group');
+}
+
+# --- not_found_rows / update_rows (2026-11-09, --web-search-pass) -----------
+{
+  my $dir = tempdir(CLEANUP => 1);
+  my $path = "$dir/output.csv";
+  my $w = open_writer($path);
+  write_group($w, 5, [
+    { stratn_no => 1, name => 'Foo Formation', final_classification => 'Valid' },
+    { stratn_no => 2, name => 'Bar Formation', final_classification => 'Not found' },
+  ]);
+  write_group($w, 6, [
+    { stratn_no => 3, name => 'Baz Formation', final_classification => 'Not found' },
+    { stratn_no => 4, name => 'Qux Formation', final_classification => 'pipeline_error' },
+  ]);
+  close $w->{fh};
+
+  is_deeply([not_found_rows($path)], [2, 3], 'every Not found stratn_no, sorted');
+
+  update_rows($path, {
+    2 => { classification => 'Valid', bibliographic_reference => 'A real paper; 2020', age_suspect => 1 },
+  });
+  my $csv = Text::CSV->new({ binary => 1 });
+  open my $fh, '<:encoding(UTF-8)', $path or die $!;
+  my $header = $csv->getline($fh);
+  my %idx; @idx{@$header} = (0 .. $#$header);
+  my @rows; while (my $r = $csv->getline($fh)) { push @rows, $r }
+  close $fh;
+  is(scalar(@rows), 4, 'row count unchanged -- update, not remove-and-reappend');
+  my ($row2) = grep { $_->[ $idx{stratn_no} ] == 2 } @rows;
+  is($row2->[ $idx{classification} ], 'Valid', 'classification updated in place');
+  is($row2->[ $idx{bibliographic_reference} ], 'A real paper; 2020');
+  is($row2->[ $idx{age_suspect} ], 1);
+  is($row2->[ $idx{name} ], 'Bar Formation', 'untouched columns on the updated row are preserved');
+  my ($row1) = grep { $_->[ $idx{stratn_no} ] == 1 } @rows;
+  is($row1->[ $idx{classification} ], 'Valid', 'a row with no update at all is left byte-for-byte alone');
+  is_deeply([not_found_rows($path)], [3], 'the updated row no longer counts as Not found');
+
+  eval { update_rows($path, { 3 => { not_a_real_column => 'x' } }) };
+  like($@, qr/unknown column/, 'an unknown column name dies rather than silently doing nothing');
+
+  update_rows($path, {});   # no-op, must not touch the file
+  is(scalar(@{[not_found_rows($path)]}), 1, 'an empty update set is a true no-op');
 }
 
 done_testing;

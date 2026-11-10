@@ -43,6 +43,22 @@ like($warnings[1], qr/stratn_no=4/);
   like($fake2->{sql}, qr/\bdoi\b/, 'doi column is selected (2026-10-06)');
 }
 
+# stratn_nos filter (2026-11-09, for --web-search-pass): same IN (...)
+# mechanics as stratc_nos above, but filtering individual names instead of
+# whole concept groups.
+{
+  my $fake = FakeDBH->new;
+  StratReader->new(dbh => $fake, stratn_nos => [101, 202]);
+  like($fake->{sql}, qr/WHERE stratn_no IN \(\?,\?\)/, 'IN clause built on stratn_no');
+  is_deeply($fake->{bind}, [101, 202], 'stratn_no values bound, not interpolated');
+
+  my $fake2 = FakeDBH->new;
+  StratReader->new(dbh => $fake2, stratc_nos => [5], stratn_nos => [101]);
+  like($fake2->{sql}, qr/WHERE stratc_no IN \(\?\) AND stratn_no IN \(\?\)/,
+    'stratc_nos and stratn_nos AND together when both given');
+  is_deeply($fake2->{bind}, [5, 101]);
+}
+
 # doi is passed through as-is, not required/validated the way name/rank/cc are
 {
   my @rows = (

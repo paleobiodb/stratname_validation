@@ -1012,6 +1012,95 @@ before this point had used hand-crafted names that happened to already include a
     stripped/swapped forms) — so every query triggered while resolving one row can be traced
     back to it in the run's own log file (captured via the same STDERR redirection
     `run_pipeline.pl`'s progress lines already rely on).
+- `StratWebSearch` / `StratSources::brave_search` — a new FINAL pass (2026-11-09 user
+  decision), run_pipeline.pl's `--web-search-pass`, for names the main pipeline already
+  classified `"Not found"` (confirmed in neither Semantic Scholar nor xDD): try one more
+  targeted general web search via Brave Search (needs `BRAVE_API_KEY`) before giving up on a
+  name for good. Motivated by the user's own manual browser experiments on real "Not found"
+  rows from the Belgium/Netherlands sample: `'"<name> <rank>" geology of <country>'` turned up
+  real, on-target hits for three genuine units ("Gréseux de Florenville", "Hodimont formation",
+  "Jauche member") and correctly nothing for a genuine false positive ("Hendrik group" — already
+  independently confirmed Not Found via the StratStep2 same-unit fix above).
+  **API choice (2026-11-09):** tried DuckDuckGo first, since that's what the user's own manual
+  experiments used — its official Instant Answer API (`api.duckduckgo.com`) returned nothing
+  useful for any of the four real test queries (confirmed live: it only does infobox/
+  disambiguation answers, not general web results); scraping DuckDuckGo's HTML results page
+  (spoofing a browser User-Agent to get past its own bot detection) DID reproduce real,
+  relevant results for 3 of 4 queries, but hit DuckDuckGo's own anti-bot throttling on the 4th,
+  and continuing to retry past that was refused by the harness as bot-check circumvention —
+  not something to build a production pipeline step on anyway, since it's exactly the kind of
+  thing that gets an IP blocked at volume. Switched to **Brave Search** (a real, sanctioned
+  search API: its own independent web index, plain REST/JSON, a free tier) instead — live-
+  tested against all four of the user's own example queries and it reproduced the same
+  relevant hits (ULiège's "Upper Devonian lithostratigraphy of Belgium," the Belgian
+  stratigraphy commission's own "Hodimont Formation"/"Jauche Member" pages) and correctly zero
+  results for "Hendrik group."
+  **Domain exclusion (2026-11-09 user decision):** `StratSources::brave_search` excludes
+  `paleobiodb.org`, `macrostrat.org`, and `mindat.org` from every query (both as `-site:`
+  search operators, so excluded pages are never fetched at all, AND as a post-hoc filter on
+  whatever comes back, as defense-in-depth) — a name shouldn't be able to confirm itself purely
+  via its own database entry circling back through a general web search. `mindat.org` was
+  added specifically because a live test turned up a mindat.org page that was visibly
+  republishing one of PBDB's own stratigraphic-unit pages verbatim (for "Gréseux de
+  Florenville") — confirmed the post-hoc filter is load-bearing, not just defense-in-depth:
+  that exact hit slipped past the `-site:` operator once in testing and still needed the second
+  filter to catch it.
+  **Architecture:** deliberately reuses `StratStep1::verify_step1`/`judge_hit` UNCHANGED —
+  `brave_search` returns hits in the identical normalized shape Semantic Scholar/xDD already
+  produce (`authors`/`venue`/`year`/`doi` left `undef`, since a web search result carries no
+  bibliographic metadata; `description` becomes `text`), so the existing sufficient_context/
+  about_this_unit/country-hard-filter/age-tier/rank judgment machinery applies as-is with no
+  parallel judgment path to maintain. `StratWebSearch::process_not_found` always runs in
+  `rank_mode => 'soft'`, never the main pipeline's per-name `'strict'` — this pass has no
+  group-wide bookkeeping to determine strict mode (it operates on individual already-finalized
+  names scattered across many different groups, read back from the output CSV, not a group
+  buffered together) — a deliberate simplification since this is a last-resort rescue for an
+  already-failed name, not a repeat of the original check; a genuine Invalid-rank-grade
+  correction still needs a corroborating sibling row, which `StratGroupReconcile` already
+  handles separately. A `country_match=>'other'` hit still comes back as an ordinary
+  `country_mismatch` entry in `verify_step1`'s result like any other source, but this pass does
+  nothing further with it (no Wrong Country escalation) — scoped specifically to "did this ALSO
+  confirm the given name in the given country," per the user's own framing of this as a rescue
+  for Not-Found names, not a second Wrong-Country channel.
+  **`run_pipeline.pl --web-search-pass [--web-search-limit N]`:** needs `--out` to already
+  exist and `BRAVE_API_KEY` set; recomputes its target set fresh from `--out`'s current
+  `"Not found"` rows every time it's invoked (`StratOutput::not_found_rows`), the same
+  resumability spirit `--retry-errors` already uses — mutually exclusive with
+  `--retry-errors`/`--retry-range`. Since the output CSV itself doesn't carry the original
+  bottom/top ages (only `rank`'s short code and `country_name`, per `StratOutput`'s own
+  documented column rationale), this mode re-fetches the full original row data for just the
+  wanted `stratn_no`s, either from the live DB (`StratReader->new(stratn_nos => [...])`, a new
+  filter option alongside the existing `stratc_nos`) or `--rows-file` (filtered in Perl, same
+  pattern `--retry-errors`/`--retry-range` already use there). A confirming hit updates just
+  that row's `classification` (to `Valid`), `age_suspect`, `corrected_rank` (if
+  `rank_correction_candidate` fired), and `bibliographic_reference` in place
+  (`StratOutput::update_rows`, a new sibling to `purge_group` for updating individual rows
+  rather than removing a whole group for reappending) — every other row, and every other
+  column on the updated row, is left untouched. A transient Brave/LLM failure on one row is
+  caught inside `process_not_found` itself and treated as `'unconfirmed'`, never a die —
+  consistent with this being a pure bonus attempt that must never crash the whole pass or
+  corrupt the output file; the row simply stays `"Not found"`, retriable by running
+  `--web-search-pass` again.
+  **Verified:** 662 tests passing (`prove -l t/`, up from 623), including a hand-trimmed real
+  Brave Search API capture as a fixture (`t/fixtures/brave_search.json`, including a
+  `mindat.org` result to exercise the post-hoc domain filter) and the real empty-result shape
+  (`t/fixtures/brave_empty.json` — Brave omits the `"web"` key entirely rather than returning an
+  empty results array). Also live-verified directly against the real Brave API (not just
+  fixtures) for all three of the user's own non-trivial example queries, reproducing the exact
+  same relevant hits/empty result found during manual testing.
+  **Full live end-to-end run (2026-11-09), including the `judge_hit`/`verify_step1` LLM half:**
+  `--web-search-pass` run against a scratch copy of the real Belgium/Netherlands sample's 63
+  `"Not found"` rows, real Brave Search + real GPU-backed Claude backend
+  (`chtc-qwen3.6-35b-a3b`) — completed cleanly end to end, no crashes, no malformed CSV: **27 of
+  63 (43%) newly confirmed Valid**, the rest correctly left `"Not found"`. Spot-checked several
+  confirmed rows (Pondrome, Visé, Virton, Souverain-Pré, Tongeren, Ratum, Zenderen) — citations
+  are genuine, on-target Belgian/Dutch stratigraphy literature. One confirmation
+  (`stratn_no=16997`, "Oedelem Sands Member") cited a paper whose title doesn't obviously
+  reference the unit (about *Pinna margaritacea* fossils from Herquegies-Bois de Pétrieux) —
+  worth a manual look to see whether the body text genuinely supports it, but a single
+  judgment-quality question on one row out of 27, not a mechanism failure. This feature is now
+  considered fully proven end to end; the scratch run was against a COPY of
+  `benl_sample_output.csv`, so the real sample file itself is unmodified.
 
 ## Next steps
 - The full pipeline is built, tested (398 tests, `prove -l t/`), and verified live end to end

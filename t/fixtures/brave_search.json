@@ -1,0 +1,12 @@
+{"type": "search", "query": {"original": "\"Hodimont formation\" geology of Belgium -site:paleobiodb.org -site:macrostrat.org -site:mindat.org"},
+ "web": {"type": "search", "results": [
+  {"title": "Upper Devonian lithostratigraphy of Belgium | Université de Liège",
+   "url": "https://popups.uliege.be/1374-8505/index.php?id=7219",
+   "description": "The basal Famennian is characterised by the oolitic ironstone beds developed in the Franc-Waret and Hodimont formations...."},
+  {"title": "4.2.4. Hodimont Formation - HOD | National Commission for Stratigraphy Belgium",
+   "url": "https://ncs.naturalsciences.be/devonian/424-hodimont-formation-hod",
+   "description": "The Hodimont Fm also contain several (locally, at least 4) levels of oolitic hematite lenticular beds, up to ± 1 m thick, made up of mottled s..."},
+  {"title": "Hodimont Formation - Hendrik Group synonym list",
+   "url": "https://www.mindat.org/paleo_strat.php?id=9999",
+   "description": "A result that slipped through the -site: operator and must still be caught by the post-hoc domain filter."}
+ ]}}

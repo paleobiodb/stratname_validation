@@ -63,6 +63,12 @@ sub sample_stratc_nos {
 # a reason to skip a row the way a missing name/rank/cc is.
 # new(stratc_nos => [...])  -- restrict to just these concept groups (e.g. from
 #   sample_stratc_nos), for a bounded evaluation run instead of the full table
+# new(stratn_nos => [...])  -- restrict to just these individual names
+#   (2026-11-09, for run_pipeline.pl's --web-search-pass: the final web-search
+#   rescue pass acts on individual already-finalized "Not found" names
+#   scattered across many different groups, not whole concept groups, so it
+#   needs this narrower filter rather than stratc_nos above). Combinable with
+#   stratc_nos (ANDed) though no current caller does both at once.
 # new()             -- connect via STRAT_DB_{HOST,PORT,NAME,USER,PASSWORD}, same
 #   defaults as StratIntervalDB (127.0.0.1:3306/pbdb, pbdbuser/floop)
 sub new {
@@ -71,11 +77,16 @@ sub new {
   unless ($rows) {
     my $dbh = _connect(%o);
     my $sql = "SELECT stratn_no, stratc_no, rank, name, cc, early_age, late_age, doi FROM $VIEW";
-    my @bind;
+    my (@where, @bind);
     if ($o{stratc_nos} && @{ $o{stratc_nos} }) {
-      $sql .= ' WHERE stratc_no IN (' . join(',', ('?') x @{ $o{stratc_nos} }) . ')';
-      @bind = @{ $o{stratc_nos} };
+      push @where, 'stratc_no IN (' . join(',', ('?') x @{ $o{stratc_nos} }) . ')';
+      push @bind, @{ $o{stratc_nos} };
     }
+    if ($o{stratn_nos} && @{ $o{stratn_nos} }) {
+      push @where, 'stratn_no IN (' . join(',', ('?') x @{ $o{stratn_nos} }) . ')';
+      push @bind, @{ $o{stratn_nos} };
+    }
+    $sql .= ' WHERE ' . join(' AND ', @where) if @where;
     $sql .= ' ORDER BY stratc_no, stratn_no';
     $rows = $dbh->selectall_arrayref($sql, { Slice => {} }, @bind);
   }
