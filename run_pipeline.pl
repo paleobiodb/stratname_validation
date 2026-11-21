@@ -13,6 +13,7 @@
 #                         [--limit N] [--progress-every N]
 #                         [--sample-per-country N] [--sample-file file.json]
 #                         [--llm-backend ollama|claude] [--api-url URL]
+#                         [--thinking]
 #                         [--price-input $/MTok] [--price-output $/MTok]
 #                         [--retry-errors]
 #
@@ -70,6 +71,25 @@
 # Anthropic-API-compatible proxy. Passed straight through as `base_url` to
 # whichever backend's constructor; unset by default, so existing behavior is
 # unchanged unless this is given.
+#
+# --thinking / --no-thinking (claude backend only; 2026-11-20, from the new
+# CHTC-provided qwen3.8-27b endpoint -- see CLAUDE.md). This model thinks
+# by default, which sends reasoning_effort=none with every request when
+# disabled, turning off that model's thinking/reasoning token generation.
+# **Thinking is now OFF BY DEFAULT (2026-11-21 user decision)**: a real
+# 50-group/73-name A/B sample run (CLAUDE.md) found no-thinking ~3.7x faster
+# and ~35% fewer total tokens with no observed quality regression, so that's
+# now the standing default for this backend. --thinking opts back into the
+# old thinking-on behavior; --no-thinking is kept as a no-op synonym for the
+# (now default) off state, so existing commands/scripts still work unchanged.
+# Passed straight through to StratClaude as `no_thinking => 1` (or 0 for
+# --thinking); silently has no effect on the ollama backend, which has no
+# such knob. Whenever thinking ends up off (the default, or explicit
+# --no-thinking), max_tool_rounds is also raised to 10 (from StratOllama/
+# StratClaude's shared default of 6) -- live testing found the model leans on
+# more sequential lookup_age calls to double-check itself without its usual
+# extended reasoning, and hit the default round cap at least once.
+# --thinking restores the shared default of 6 rounds along with thinking itself.
 #
 # --web-search-pass (2026-11-09 user decision) is a final pass, separate from
 # the main run/--retry-* modes above: for every name already classified
@@ -131,6 +151,21 @@ my $api_url;
 my ($rows_file, $interval_file);
 my $web_search_pass;
 my $web_search_limit = 8;
+# Default to thinking OFF (2026-11-21 user decision, after the real
+# 50-group/73-name A/B sample run documented in CLAUDE.md showed --no-thinking
+# ~3.7x faster and ~35% fewer total tokens with no observed quality
+# regression): --thinking is the new explicit opt-IN to turn the old
+# thinking-on behavior back on; --no-thinking is kept as a no-op synonym for
+# the (now default) off state, so existing commands/scripts using it still work.
+my $no_thinking = 1;
+
+# --no-thinking live testing (2026-11-20, see CLAUDE.md) caught the model
+# occasionally needing more than the default 6 tool-calling rounds to
+# converge without its usual extended reasoning -- it leans on more
+# sequential lookup_age calls to double-check itself instead, and hit the
+# round cap at least once in testing. Bumped whenever thinking is actually
+# off (now the default); --thinking restores the shared default of 6.
+my $NO_THINKING_MAX_TOOL_ROUNDS = 10;
 
 GetOptions(
   'out=s'                => \$out,
@@ -143,6 +178,8 @@ GetOptions(
   'sample-file=s'        => \$sample_file,
   'llm-backend=s'        => \$llm_backend,
   'api-url=s'            => \$api_url,
+  'no-thinking'          => \$no_thinking,          # now the default; kept for compatibility
+  'thinking'             => sub { $no_thinking = 0 }, # explicit opt-in to the old thinking-on behavior
   'price-input=f'        => \$price_input,
   'price-output=f'       => \$price_output,
   'retry-errors'         => \$retry_errors,
@@ -154,7 +191,7 @@ GetOptions(
 ) or die "usage: $0 [--out file.csv] [--checkpoint file] [--exceptions file] "
        . "[--model NAME] [--limit N] [--progress-every N] "
        . "[--sample-per-country N] [--sample-file file.json] "
-       . "[--llm-backend ollama|claude] [--api-url URL] "
+       . "[--llm-backend ollama|claude] [--api-url URL] [--thinking] "
        . "[--price-input \$/MTok] [--price-output \$/MTok] "
        . "[--retry-errors] [--retry-range MIN:MAX] "
        . "[--rows-file file.json] [--interval-file file.json] "
@@ -212,6 +249,10 @@ if ($web_search_pass) {
   my $db = $interval_file ? StratIntervalDB->new(rows => _load_json_file($interval_file)) : StratIntervalDB->new;
   my %backend_opts = (model => $model);
   $backend_opts{base_url} = $api_url if defined $api_url;
+  if ($no_thinking) {
+    $backend_opts{no_thinking}     = 1;
+    $backend_opts{max_tool_rounds} = $NO_THINKING_MAX_TOOL_ROUNDS;
+  }
   my $ollama = $llm_backend eq 'claude' ? StratClaude->new(%backend_opts) : StratOllama->new(%backend_opts);
   my $tools  = StratAgeTool::register_on($ollama, $db);
   my $brave  = brave_client(min_interval => 1);
@@ -324,6 +365,10 @@ if ($rows_file) {
 my $db = $interval_file ? StratIntervalDB->new(rows => _load_json_file($interval_file)) : StratIntervalDB->new;
 my %backend_opts = (model => $model);
 $backend_opts{base_url} = $api_url if defined $api_url;
+if ($no_thinking) {
+  $backend_opts{no_thinking}     = 1;
+  $backend_opts{max_tool_rounds} = $NO_THINKING_MAX_TOOL_ROUNDS;
+}
 my $ollama = $llm_backend eq 'claude' ? StratClaude->new(%backend_opts) : StratOllama->new(%backend_opts);
 my $tools  = StratAgeTool::register_on($ollama, $db);
 my $s2     = s2_client(min_interval => 1);

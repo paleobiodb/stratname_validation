@@ -42,6 +42,8 @@ sub new {
     max_tokens      => 4096,
     max_tool_rounds => 6,
     api_key         => $api_key,
+    no_thinking     => 0,   # send reasoning_effort=none with every request (thinking
+                             # off for proxy-served thinking models, e.g. Qwen3 on CHTC)
     transport       => sub {
       my ($url, $body) = @_;
       my $r = $ua->post($url, { headers => {
@@ -176,6 +178,7 @@ sub chat {
   my ($self, $messages, $tool_schemas, %o) = @_;
   my ($system, $claude_msgs) = _to_claude_messages($messages);
   my $body = { model => $self->{model}, max_tokens => $self->{max_tokens}, messages => $claude_msgs };
+  $body->{reasoning_effort} = 'none' if $self->{no_thinking};
   $body->{system} = $system if defined $system && length $system;
   $body->{tools}  = _to_claude_tools($tool_schemas) if $tool_schemas && @$tool_schemas;
   $body->{output_config} = { format => { type => 'json_schema', schema => _tighten_schema($o{format}) } }

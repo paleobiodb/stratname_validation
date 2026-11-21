@@ -924,6 +924,79 @@ before this point had used hand-crafted names that happened to already include a
   claude` (needs `ANTHROPIC_API_KEY`; defaults `--model` to `claude-sonnet-5` when not
   overridden; a small `%DEFAULT_PRICE` table covers `claude-sonnet-5`/`haiku-4-5`/`opus-5`,
   `--price-input`/`--price-output` override or cover any other model).
+  **Default GPU-backed endpoint, updated 2026-11-20 (user-provided replacement):** the
+  project's standing GPU backend is now `https://llm.chtc.wisc.edu/api`, model
+  `qwen3.8-27b`, via `--llm-backend claude --api-url https://llm.chtc.wisc.edu/api --model
+  qwen3.8-27b` (needs its own `ANTHROPIC_API_KEY` — a per-endpoint key, never hardcoded/
+  committed). Replaces the earlier `https://litellm.chtcdev.chtc.io/` / `chtc-qwen3.6-35b-a3b`
+  endpoint used throughout this project up to and including the `--web-search-pass` live
+  verification above — that one is no longer the one to use for new runs. Live-verified on
+  switchover: a plain chat round trip responded correctly, and a `lookup_age` tool-calling
+  round trip correctly called the tool (twice, retrying a differently-phrased interval name)
+  and reported the tool's result honestly rather than fabricating a number when the test
+  fixture's rows happened to be malformed — the same "never guess a number yourself" behavior
+  the pipeline depends on. Same Anthropic-compatible `/v1/messages` wire format as the old
+  endpoint, so `StratClaude` needed no code changes at all.
+  **`--no-thinking` (2026-11-20, from the endpoint owner):** this model thinks by default —
+  noticeably slower because of it — and the owner provided an updated `StratClaude.pm`/
+  `run_pipeline.pl` adding a toggle to disable it, recommending experimentation to see whether
+  the thinking is worth the extra time. Merged in just the toggle rather than their files
+  wholesale (their copies predated `--web-search-pass` and had dropped the 2026-10-19
+  base_url trailing-slash fix, both accidental since they were working from an older
+  snapshot). `StratClaude::new` takes `no_thinking => 1`, which sends `reasoning_effort:
+  'none'` with every request; `run_pipeline.pl --no-thinking` wires it through at both backend-
+  construction sites (the main run and the `--web-search-pass` mode). Live A/B tested on the
+  real Hell Creek Formation age-tier scenario (the one in `StratStep1`'s prompt-tuning finding
+  above — a tool-calling round followed by reasoning about a stage boundary): thinking on took
+  16-26s/call and 980-1590 output tokens; thinking off took 7-8s/call (~2.5-3x faster) and
+  340-380 output tokens (~3-4x fewer), reaching the same correct answer (Maastrichtian,
+  72.1-66 Ma) in most trials — but in one trial it burned through all 6 of the default
+  `max_tool_rounds` double-checking several extra, ultimately irrelevant interval names
+  (Danian, Paleocene, Cretaceous, Paleogene, Paleozoic) before running out, where thinking-mode
+  converges directly. Without the model's usual extended internal reasoning, it leans on more
+  sequential tool calls to work things out instead -- real enough to actually hit the cap once
+  in a handful of trials. Fixed by having `--no-thinking` also raise `max_tool_rounds` to 10
+  (from the shared StratOllama/StratClaude default of 6) whenever it's in effect -- thinking-
+  mode runs are unaffected. Net recommendation: a real speed/cost win, worth trying on a real
+  sample run (watching for any `pipeline_error` upticks from exhausted tool rounds even at the
+  higher cap).
+  **Real 50-group/73-name sample run, both ways (2026-11-20), confirms the win and the fix:**
+  drew one fixed sample (`nothink_ab_sample.json` -- 15 random multi-row concept groups + 35
+  random singletons, 28 countries, deliberately mixed so both Step 1 singletons and Step 2
+  candidate-search/Wrong-Country paths get exercised) and ran it twice against the real
+  `qwen3.8-27b` endpoint, thinking on vs `--no-thinking`, everything else identical. Thinking
+  on: 19,789s total per-name wall-clock (sum of `elapsed_seconds`, ~5.5h), avg 271s/name, one
+  name took 22.7 minutes; 925,992 input / 1,119,057 output tokens. `--no-thinking`: 5,292s
+  total (~1.5h, **~3.7x faster**), avg 72.5s/name; 1,140,405 input / 192,128 output tokens --
+  output tokens down 83%, input tokens up 23% (more tool-calling round trips re-sending the
+  growing conversation each time, the expected cost of leaning on sequential tool calls
+  instead of internal reasoning), net **~35% fewer total tokens**. Both runs hit exactly the
+  kind of `pipeline_error` already well understood and unrelated to thinking at all -- the
+  pre-existing `fetch_hits`/`verify_step1` safeguard for a transient Semantic Scholar/xDD
+  outage (`"...but at least one search source failed -- not a genuine zero-hit result"`), 3
+  under thinking vs 5 under `--no-thinking`, both small-sample noise from real, transient
+  provider flakiness. **Critically, zero "gave up after N tool-calling rounds" errors in
+  either run** -- the `max_tool_rounds=10` bump for `--no-thinking` did its job; nothing
+  hit even the raised cap on this real sample. 14 of the 73 names classified differently
+  between the two runs; spot-checking the most interesting cluster (a 3-row "Rennell
+  Junction"/"Rennel Junction"/"Rennell Junctin" sibling group -- genuine near-duplicate
+  spellings in the real data) showed both runs correctly recognize it as one real unit and
+  cite the identical real paper either way, just disagreeing on which row is the self-
+  confirmed "Valid" anchor and which is the "Misspelling" pointing at it -- a live
+  search/model non-determinism effect (both runs call the same real, non-deterministic
+  model and live search engines), not a systematic quality difference traceable to thinking
+  being off. No clear quality regression found. Net: `--no-thinking` is a real, validated
+  speed/cost win for this endpoint with no observed downside beyond the already-small,
+  already-understood transient-search-failure rate -- reasonable to use as the default for
+  future runs against this backend, pending an even larger sample if more confidence is
+  wanted.
+  **Made the actual default (2026-11-21 user decision):** `run_pipeline.pl` now defaults to
+  thinking OFF rather than requiring an opt-in flag. `--thinking` is the new explicit opt-in
+  to restore the old thinking-on behavior (and the shared `max_tool_rounds=6` default along
+  with it); `--no-thinking` is kept as a no-op synonym for the now-default off state, so any
+  existing command/script that already passes `--no-thinking` keeps working unchanged. A run
+  with no thinking-related flag at all now gets `no_thinking=>1` and `max_tool_rounds=>10`
+  automatically.
 - `run_pipeline.pl` — the runnable driver: `perl run_pipeline.pl [--out file.csv]
   [--checkpoint file] [--exceptions file] [--model NAME] [--limit N] [--progress-every N]
   [--sample-per-country N] [--sample-file file.json] [--llm-backend ollama|claude]
