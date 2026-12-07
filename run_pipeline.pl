@@ -12,6 +12,7 @@
 #                         [--exceptions exceptions.json] [--model MODEL]
 #                         [--limit N] [--progress-every N]
 #                         [--sample-per-country N] [--sample-file file.json]
+#                         [--macrostrat-unmatched] [--view NAME]
 #                         [--llm-backend ollama|claude] [--api-url URL]
 #                         [--thinking]
 #                         [--price-input $/MTok] [--price-output $/MTok]
@@ -49,6 +50,28 @@
 # from there on any later run with the same --sample-file, so a resumed run
 # (via --checkpoint) sees the identical group set rather than a fresh random
 # draw -- resumability depends on this.
+#
+# --macrostrat-unmatched (2026-11-21 user decision, the real main run's
+# phase 1) selects every concept group where NOT ONE member has a row in
+# strat_ms_matches (a join against Macrostrat's own name matches) -- i.e.
+# "check all stratigraphic names that don't match anything in Macrostrat"
+# first, deferring groups with at least one already-Macrostrat-matched
+# sibling ("mixed" groups -- a much smaller set) to a later phase, so every
+# group this phase touches keeps full sibling context for Step 2b/2c
+# reconciliation. Same --sample-file save/reload resumability mechanism as
+# --sample-per-country above (and compatible with --retry-range, which
+# already sources its group list from --sample-file). Mutually exclusive
+# with --sample-per-country.
+#
+# --view NAME overrides StratReader's default pinned snapshot
+# (v1_strat_names_view) with a different view/table to read from -- e.g.
+# --view strat_names_view to read the live, mutable view directly (2026-11-21
+# user request, for this same phase-1 main run: strat_ms_matches reflects the
+# live table's current state, so the live view is what phase 1 is checked
+# against this time, not the reproducibility-pinned snapshot used for sample
+# runs elsewhere in this project). Applies to every StratReader query this
+# script makes (the main row read, --sample-per-country/--macrostrat-unmatched's
+# own group-finding queries, and --web-search-pass's stratn_nos lookup).
 #
 # --llm-backend claude uses the real Claude API (StratClaude) instead of local
 # Ollama -- built to get a measured cost estimate for the full run and to
@@ -111,7 +134,7 @@ use utf8;
 use FindBin; use lib "$FindBin::Bin/lib";
 use Getopt::Long;
 use JSON::PP;
-use StratReader qw(sample_stratc_nos);
+use StratReader qw(sample_stratc_nos macrostrat_unmatched_groups);
 use StratIntervalDB;
 use StratOllama;
 use StratClaude;
@@ -143,6 +166,8 @@ my $limit;              # stop after this many groups (bounded trial runs)
 my $progress_every  = 1;
 my $sample_per_country;
 my $sample_file     = 'strat_sample.json';
+my $macrostrat_unmatched;
+my $view;   # override StratReader's default pinned v1_strat_names_view
 my $llm_backend     = 'ollama';
 my ($price_input, $price_output);
 my $retry_errors;
@@ -176,6 +201,8 @@ GetOptions(
   'progress-every=i'     => \$progress_every,
   'sample-per-country=i' => \$sample_per_country,
   'sample-file=s'        => \$sample_file,
+  'macrostrat-unmatched' => \$macrostrat_unmatched,
+  'view=s'               => \$view,
   'llm-backend=s'        => \$llm_backend,
   'api-url=s'            => \$api_url,
   'no-thinking'          => \$no_thinking,          # now the default; kept for compatibility
@@ -191,6 +218,7 @@ GetOptions(
 ) or die "usage: $0 [--out file.csv] [--checkpoint file] [--exceptions file] "
        . "[--model NAME] [--limit N] [--progress-every N] "
        . "[--sample-per-country N] [--sample-file file.json] "
+       . "[--macrostrat-unmatched] [--view NAME] "
        . "[--llm-backend ollama|claude] [--api-url URL] [--thinking] "
        . "[--price-input \$/MTok] [--price-output \$/MTok] "
        . "[--retry-errors] [--retry-range MIN:MAX] "
@@ -214,6 +242,9 @@ my %DEFAULT_PRICE = (
 
 die "--retry-errors and --retry-range are mutually exclusive\n" if $retry_errors && defined $retry_range;
 my $retry_mode = $retry_errors || defined $retry_range;
+
+die "--macrostrat-unmatched and --sample-per-country are mutually exclusive\n"
+  if $macrostrat_unmatched && $sample_per_country;
 
 sub _load_json_file {
   my ($path) = @_;
@@ -243,7 +274,7 @@ if ($web_search_pass) {
     my %want = map { $_ => 1 } @stratns;
     @rows = grep { $want{ $_->{stratn_no} } } @$all_rows;
   } else {
-    @rows = StratReader->new(stratn_nos => \@stratns)->rows;
+    @rows = StratReader->new(stratn_nos => \@stratns, ($view ? (view => $view) : ()))->rows;
   }
 
   my $db = $interval_file ? StratIntervalDB->new(rows => _load_json_file($interval_file)) : StratIntervalDB->new;
@@ -344,23 +375,37 @@ if ($rows_file) {
     print STDERR scalar(@groups) . " group(s) in range $retry_range will be redone: "
       . join(',', @groups) . "\n";
   }
-  $reader = StratReader->new(stratc_nos => \@groups);
+  $reader = StratReader->new(stratc_nos => \@groups, ($view ? (view => $view) : ()));
 } elsif ($sample_per_country) {
   my $stratc_nos;
   if (-e $sample_file) {
     $stratc_nos = _load_json_file($sample_file);
     print STDERR 'Loaded existing sample (' . scalar(@$stratc_nos) . " groups) from $sample_file\n";
   } else {
-    $stratc_nos = sample_stratc_nos($sample_per_country);
+    $stratc_nos = sample_stratc_nos($sample_per_country, $view ? (view => $view) : ());
     open my $fh, '>', $sample_file or die "can't write $sample_file: $!\n";
     print $fh JSON::PP->new->canonical->encode($stratc_nos);
     close $fh;
     print STDERR 'Sampled ' . scalar(@$stratc_nos)
       . " concept groups (~$sample_per_country/country), saved to $sample_file\n";
   }
-  $reader = StratReader->new(stratc_nos => $stratc_nos);
+  $reader = StratReader->new(stratc_nos => $stratc_nos, ($view ? (view => $view) : ()));
+} elsif ($macrostrat_unmatched) {
+  my $stratc_nos;
+  if (-e $sample_file) {
+    $stratc_nos = _load_json_file($sample_file);
+    print STDERR 'Loaded existing group list (' . scalar(@$stratc_nos) . " groups) from $sample_file\n";
+  } else {
+    $stratc_nos = macrostrat_unmatched_groups($view ? (view => $view) : ());
+    open my $fh, '>', $sample_file or die "can't write $sample_file: $!\n";
+    print $fh JSON::PP->new->canonical->encode($stratc_nos);
+    close $fh;
+    print STDERR 'Found ' . scalar(@$stratc_nos)
+      . " concept groups with zero Macrostrat matches, saved to $sample_file\n";
+  }
+  $reader = StratReader->new(stratc_nos => $stratc_nos, ($view ? (view => $view) : ()));
 } else {
-  $reader = StratReader->new;
+  $reader = StratReader->new($view ? (view => $view) : ());
 }
 my $db = $interval_file ? StratIntervalDB->new(rows => _load_json_file($interval_file)) : StratIntervalDB->new;
 my %backend_opts = (model => $model);

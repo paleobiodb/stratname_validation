@@ -73,4 +73,41 @@ like($warnings[1], qr/stratn_no=4/);
   is($got[1]{doi}, undef, 'missing doi does not get the row skipped');
 }
 
+# view override (2026-11-21, for the real main run's phase 1 against the
+# live strat_names_view instead of the default pinned v1_strat_names_view)
+{
+  my $fake = FakeDBH->new;
+  StratReader->new(dbh => $fake);
+  like($fake->{sql}, qr/FROM v1_strat_names_view\b/, 'default view is the pinned snapshot');
+
+  my $fake2 = FakeDBH->new;
+  StratReader->new(dbh => $fake2, view => 'strat_names_view');
+  like($fake2->{sql}, qr/FROM strat_names_view\b/, 'view override honored');
+
+  eval { StratReader->new(dbh => FakeDBH->new, view => 'x; DROP TABLE foo') };
+  like($@, qr/invalid view name/, 'non-identifier view name rejected');
+}
+
+# macrostrat_unmatched_groups: whole-group query against strat_ms_matches
+# (2026-11-21, the real main run's phase 1 -- see run_pipeline.pl)
+{
+  package FakeDBH2;
+  sub new { return bless {}, shift }
+  sub selectall_arrayref {
+    my ($self, $sql) = @_;
+    $self->{sql} = $sql;
+    return [ [10], [20] ];
+  }
+  package main;
+  my $fake = FakeDBH2->new;
+  my $got = StratReader::macrostrat_unmatched_groups(dbh => $fake);
+  is_deeply($got, [10, 20], 'returns the stratc_no list');
+  like($fake->{sql}, qr/strat_ms_matches/, 'joins against strat_ms_matches');
+  like($fake->{sql}, qr/FROM v1_strat_names_view\b/, 'default view used');
+
+  my $fake2 = FakeDBH2->new;
+  StratReader::macrostrat_unmatched_groups(dbh => $fake2, view => 'strat_names_view');
+  like($fake2->{sql}, qr/FROM strat_names_view\b/, 'view override honored');
+}
+
 done_testing;

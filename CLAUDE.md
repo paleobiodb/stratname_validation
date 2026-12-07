@@ -808,6 +808,24 @@ before this point had used hand-crafted names that happened to already include a
   also now how `run_pipeline.pl --rows-file` (2026-10-15) feeds it a static export instead of
   a live query (see its entry above). `DBI` itself is `require`d lazily inside `_connect`,
   not `use`d at the top of the file, so `new(rows => ...)` never needs `DBI` installed at all.
+  **`view` override, and `macrostrat_unmatched_groups` (2026-11-21, for the real main run's
+  phase 1):** every DB-querying entry point (`new`, `sample_stratc_nos`, the new
+  `macrostrat_unmatched_groups`) now takes an optional `view => '...'` to read from something
+  other than the default pinned `v1_strat_names_view` -- validated as a bare SQL identifier
+  (`_view`) since it's interpolated directly into the query, not bound. Built because the user
+  explicitly asked to read from the LIVE `strat_names_view` for this real main run (not the
+  reproducibility-pinned snapshot sample/test runs use) -- `strat_ms_matches` reflects the live
+  table's current state, so checking the live view is what actually makes sense for a genuine
+  production pass. `macrostrat_unmatched_groups(%o)` is the phase-1 group finder: joins the
+  given view against `pbdb.strat_ms_matches` (Macrostrat's own name-match table, `stratn_no`/
+  `stratn_id`/`score`) and returns every `stratc_no` where NOT ONE member has a matching row --
+  a whole-group query, deliberately, not a per-name one (see `run_pipeline.pl --macrostrat-
+  unmatched` below for why). Live-verified against the real DB: 16,493 fully-unmatched groups
+  (19,306 names, after `StratReader`'s own bad-row skip) against the live `strat_names_view`,
+  vs. 1,064 "mixed" groups (containing both a matched and an unmatched sibling, ~1,420 of the
+  unmatched names) deliberately excluded from this count and deferred to a later phase --
+  2026-11-21 user decision, to keep every group this phase touches complete for Step 2b/2c
+  reconciliation rather than starving it of a matched sibling's context.
 - `StratGroupReconcile` — Step 2b/2c and the final documentation decision (Section 2/4), a
   pure function (`reconcile_group`) over one group's buffered raw per-name results, no
   search/LLM/DB. Per name: `valid` passes through (a soft-mode `rank_correction_candidate`
@@ -999,10 +1017,25 @@ before this point had used hand-crafted names that happened to already include a
   automatically.
 - `run_pipeline.pl` — the runnable driver: `perl run_pipeline.pl [--out file.csv]
   [--checkpoint file] [--exceptions file] [--model NAME] [--limit N] [--progress-every N]
-  [--sample-per-country N] [--sample-file file.json] [--llm-backend ollama|claude]
+  [--sample-per-country N] [--sample-file file.json] [--macrostrat-unmatched] [--view NAME]
+  [--llm-backend ollama|claude]
   [--api-url URL] [--rows-file file.json] [--interval-file file.json]
   [--price-input $/MTok] [--price-output $/MTok] [--retry-errors]
-  [--retry-range MIN:MAX]`. `--api-url` (2026-10-15 user request) overrides whichever
+  [--retry-range MIN:MAX]`.
+  **`--macrostrat-unmatched`/`--view` (2026-11-21 user decision, the real main run's phase 1):**
+  `--macrostrat-unmatched` selects exactly the group set `StratReader::macrostrat_unmatched_groups`
+  computes (see its entry above) -- every concept group with zero Macrostrat matches across all
+  its members -- via the same save-to-`--sample-file`-on-first-use/reload-on-later-runs
+  mechanism `--sample-per-country` already uses (so it's compatible with `--checkpoint`
+  resumability and with `--retry-range`, which already sources its group list from
+  `--sample-file`); mutually exclusive with `--sample-per-country` (both populate the same
+  group-list mechanism). `--view NAME` overrides the default pinned `v1_strat_names_view` for
+  every `StratReader` query this script makes (the main row read,
+  `--sample-per-country`/`--macrostrat-unmatched`'s own group-finding queries, and
+  `--web-search-pass`'s `stratn_nos` lookup) -- e.g. `--view strat_names_view` to read the live,
+  mutable table directly, which the user explicitly asked for on this real main run (unlike the
+  reproducibility-pinned snapshot used for sample/test runs elsewhere in this project).
+  `--api-url` (2026-10-15 user request) overrides whichever
   backend's own default endpoint (`StratOllama`'s `http://localhost:11434` or
   `StratClaude`'s `https://api.anthropic.com`) -- passed straight through as `base_url` to
   the constructor; both modules already accepted this as a constructor option, `run_pipeline.pl`
