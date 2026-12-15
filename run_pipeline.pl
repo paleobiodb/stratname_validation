@@ -15,6 +15,7 @@
 #                         [--macrostrat-unmatched] [--view NAME]
 #                         [--llm-backend ollama|claude] [--api-url URL]
 #                         [--thinking]
+#                         [--s2-interval SECONDS]
 #                         [--price-input $/MTok] [--price-output $/MTok]
 #                         [--retry-errors]
 #
@@ -82,6 +83,9 @@
 # price table covers claude-sonnet-5/haiku-4-5/opus-5; --price-input/
 # --price-output overrides or covers any other model).
 #
+# --s2-interval SECONDS sets the minimum pacing between Semantic Scholar requests
+# (default 2; raise it, e.g. 4, if a run hits many HTTP 429 rate-limit failures).
+#
 # --llm-backend ollama (default) needs Ollama reachable (default model
 # llama3.1:8b). Either backend needs S2_API_KEY set for real Semantic Scholar
 # search (xDD needs no key). See CLAUDE.md for the performance finding: the
@@ -108,7 +112,7 @@
 # Passed straight through to StratClaude as `no_thinking => 1` (or 0 for
 # --thinking); silently has no effect on the ollama backend, which has no
 # such knob. Whenever thinking ends up off (the default, or explicit
-# --no-thinking), max_tool_rounds is also raised to 10 (from StratOllama/
+# --no-thinking), max_tool_rounds is also raised to 20 (from StratOllama/
 # StratClaude's shared default of 6) -- live testing found the model leans on
 # more sequential lookup_age calls to double-check itself without its usual
 # extended reasoning, and hit the default round cap at least once.
@@ -170,6 +174,7 @@ my $macrostrat_unmatched;
 my $view;   # override StratReader's default pinned v1_strat_names_view
 my $llm_backend     = 'ollama';
 my ($price_input, $price_output);
+my $s2_interval = 2;   # min seconds between Semantic Scholar requests
 my $retry_errors;
 my $retry_range;
 my $api_url;
@@ -190,7 +195,7 @@ my $no_thinking = 1;
 # sequential lookup_age calls to double-check itself instead, and hit the
 # round cap at least once in testing. Bumped whenever thinking is actually
 # off (now the default); --thinking restores the shared default of 6.
-my $NO_THINKING_MAX_TOOL_ROUNDS = 10;
+my $NO_THINKING_MAX_TOOL_ROUNDS = 20;
 
 GetOptions(
   'out=s'                => \$out,
@@ -207,6 +212,7 @@ GetOptions(
   'api-url=s'            => \$api_url,
   'no-thinking'          => \$no_thinking,          # now the default; kept for compatibility
   'thinking'             => sub { $no_thinking = 0 }, # explicit opt-in to the old thinking-on behavior
+  's2-interval=f'         => \$s2_interval,
   'price-input=f'        => \$price_input,
   'price-output=f'       => \$price_output,
   'retry-errors'         => \$retry_errors,
@@ -220,10 +226,13 @@ GetOptions(
        . "[--sample-per-country N] [--sample-file file.json] "
        . "[--macrostrat-unmatched] [--view NAME] "
        . "[--llm-backend ollama|claude] [--api-url URL] [--thinking] "
+       . "[--s2-interval SECONDS] "
        . "[--price-input \$/MTok] [--price-output \$/MTok] "
        . "[--retry-errors] [--retry-range MIN:MAX] "
        . "[--rows-file file.json] [--interval-file file.json] "
        . "[--web-search-pass] [--web-search-limit N]\n";
+
+die "--s2-interval must be >= 0\n" if $s2_interval < 0;
 
 die "--web-search-pass is mutually exclusive with --retry-errors/--retry-range\n"
   if $web_search_pass && ($retry_errors || defined $retry_range);
@@ -416,7 +425,7 @@ if ($no_thinking) {
 }
 my $ollama = $llm_backend eq 'claude' ? StratClaude->new(%backend_opts) : StratOllama->new(%backend_opts);
 my $tools  = StratAgeTool::register_on($ollama, $db);
-my $s2     = s2_client(min_interval => 1);
+my $s2     = s2_client(min_interval => $s2_interval);
 my $xdd    = xdd_client(min_interval => 1);
 
 my $checkpoint = $retry_mode ? undef : load_checkpoint($checkpoint_path);
