@@ -86,6 +86,8 @@ unlike($url, qr/doi=/, 'no doi given -> no doi param at all');
   like($url, qr/-site%3Apaleobiodb\.org/, 'excludes paleobiodb.org via -site: operator');
   like($url, qr/-site%3Amacrostrat\.org/, 'excludes macrostrat.org via -site: operator');
   like($url, qr/-site%3Amindat\.org/, 'excludes mindat.org via -site: operator');
+  like($url, qr/-site%3Awikipedia\.org/, 'excludes wikipedia.org via -site: operator');
+  like($url, qr/-site%3Awikiwand\.com/, 'excludes wikiwand.com via -site: operator');
   like($url, qr{^https://api\.search\.brave\.com/res/v1/web/search\?}, 'Brave endpoint');
 
   is(scalar(() = brave_search(http_with('brave_empty.json', \$url), '"Hendrik Group" geology of the Netherlands')),

@@ -132,6 +132,17 @@
 # resumability, the same spirit as --retry-errors). Honors --rows-file for
 # the original row data (bottom/top ages, country, rank) the same way the
 # main run does, since --out alone doesn't carry that.
+#
+# --geolex-pass is the same pass run against Geolex.org (StratGeolex; no API
+# key needed) instead of Brave: one GET searches every country sub-site at
+# once, and a unit whose name matches is judged from its detail page. Same
+# update-in-place and resumability behavior; --web-search-names caps it too.
+#
+# --web-search-limit N is how many Brave results to fetch per query (default 8;
+# Brave itself rejects more than 20). --web-search-names N caps how many
+# Not-found names one run tries (the first N in the file, so a small test
+# batch can be run before committing to the full set; later runs pick up
+# whichever rows are still Not found).
 use strict;
 use warnings;
 use utf8;
@@ -149,6 +160,7 @@ use StratSources qw(s2_client xdd_client brave_client);
 use StratPipeline qw(run_group);
 use StratGroupReconcile qw(reconcile_group);
 use StratWebSearch qw(process_not_found);
+use StratGeolex qw(process_geolex);
 use StratOutput qw(open_writer write_group format_reference load_checkpoint save_checkpoint
                     pipeline_error_groups purge_group not_found_rows update_rows);
 use StratPositionalModifier qw(load_exceptions save_exceptions);
@@ -180,7 +192,9 @@ my $retry_range;
 my $api_url;
 my ($rows_file, $interval_file);
 my $web_search_pass;
+my $geolex_pass;
 my $web_search_limit = 8;
+my $web_search_names;   # cap on how many Not-found names one --web-search-pass run tries
 # Default to thinking OFF (2026-11-21 user decision, after the real
 # 50-group/73-name A/B sample run documented in CLAUDE.md showed --no-thinking
 # ~3.7x faster and ~35% fewer total tokens with no observed quality
@@ -220,7 +234,9 @@ GetOptions(
   'rows-file=s'          => \$rows_file,
   'interval-file=s'      => \$interval_file,
   'web-search-pass'      => \$web_search_pass,
+  'geolex-pass'          => \$geolex_pass,
   'web-search-limit=i'   => \$web_search_limit,
+  'web-search-names=i'   => \$web_search_names,
 ) or die "usage: $0 [--out file.csv] [--checkpoint file] [--exceptions file] "
        . "[--model NAME] [--limit N] [--progress-every N] "
        . "[--sample-per-country N] [--sample-file file.json] "
@@ -230,12 +246,16 @@ GetOptions(
        . "[--price-input \$/MTok] [--price-output \$/MTok] "
        . "[--retry-errors] [--retry-range MIN:MAX] "
        . "[--rows-file file.json] [--interval-file file.json] "
-       . "[--web-search-pass] [--web-search-limit N]\n";
+       . "[--web-search-pass] [--web-search-limit N] [--web-search-names N] [--geolex-pass]\n";
 
 die "--s2-interval must be >= 0\n" if $s2_interval < 0;
 
+die "--web-search-limit must be 1-20 (Brave's maximum)\n"
+  if $web_search_limit < 1 || $web_search_limit > 20;
 die "--web-search-pass is mutually exclusive with --retry-errors/--retry-range\n"
   if $web_search_pass && ($retry_errors || defined $retry_range);
+die "--geolex-pass is mutually exclusive with --web-search-pass/--retry-errors/--retry-range\n"
+  if $geolex_pass && ($web_search_pass || $retry_errors || defined $retry_range);
 
 die "--llm-backend must be 'ollama' or 'claude', got '$llm_backend'\n"
   unless $llm_backend eq 'ollama' || $llm_backend eq 'claude';
@@ -267,14 +287,17 @@ sub _load_json_file {
   return JSON::PP::decode_json($json);
 }
 
-if ($web_search_pass) {
-  die "--web-search-pass needs --out ($out) to already exist\n" unless -e $out;
+if ($web_search_pass || $geolex_pass) {
+  my $pass_flag = $geolex_pass ? "--geolex-pass" : "--web-search-pass";
+  my $pass_via  = $geolex_pass ? "Geolex.org" : "Brave Search";
+  die "$pass_flag needs --out ($out) to already exist\n" unless -e $out;
   my @stratns = not_found_rows($out);
+  splice(@stratns, $web_search_names) if defined $web_search_names && @stratns > $web_search_names;
   unless (@stratns) {
     print STDERR "No 'Not found' rows found in $out -- nothing to web-search.\n";
     exit 0;
   }
-  print STDERR scalar(@stratns) . " 'Not found' name(s) will be tried via Brave Search: "
+  print STDERR scalar(@stratns) . " 'Not found' name(s) will be tried via $pass_via: "
     . join(',', @stratns) . "\n";
 
   my @rows;
@@ -295,7 +318,7 @@ if ($web_search_pass) {
   }
   my $ollama = $llm_backend eq 'claude' ? StratClaude->new(%backend_opts) : StratOllama->new(%backend_opts);
   my $tools  = StratAgeTool::register_on($ollama, $db);
-  my $brave  = brave_client(min_interval => 1);
+  my $brave  = $geolex_pass ? xdd_client(min_interval => 1) : brave_client(min_interval => 1);
 
   my %updates;
   my ($n, $n_confirmed) = (0, 0);
@@ -303,7 +326,7 @@ if ($web_search_pass) {
     my $rank_full = StratRank::rank_name($row->{rank});
     my $country   = StratCountry::country_info($row->{cc});
     my @terms     = StratCountry::country_terms($row->{cc});
-    my $r = process_not_found(
+    my $r = ($geolex_pass ? \&process_geolex : \&process_not_found)->(
       http => $brave, limit => $web_search_limit,
       stratn_no => $row->{stratn_no}, name => $row->{name}, rank_full => $rank_full,
       country_name => ($country ? $country->{name} : $row->{cc}), country_terms => \@terms,
@@ -324,7 +347,7 @@ if ($web_search_pass) {
       if $n % $progress_every == 0;
   }
   update_rows($out, \%updates);
-  print STDERR "Done. $n name(s) tried via Brave Search, $n_confirmed newly confirmed Valid. Output: $out\n";
+  print STDERR "Done. $n name(s) tried via $pass_via, $n_confirmed newly confirmed Valid. Output: $out\n";
   exit 0;
 }
 

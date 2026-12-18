@@ -72,17 +72,23 @@ sub _call_transport {
 # errors (status 599). Dies on other failures or when retries are exhausted.
 sub get_json {
   my ($self, $url) = @_;
+  my $content = $self->get_text($url);
+  my $data = eval { JSON::PP->new->utf8->decode($content) };
+  die "bad JSON from $url: $@" unless defined $data;
+  return $data;
+}
+
+# GET $url; returns the raw response bytes (for HTML pages -- the Geolex.org
+# pass), with the same pacing, retry and backoff behavior as get_json.
+sub get_text {
+  my ($self, $url) = @_;
   my $delay = $self->{base_delay};
   for my $attempt (0 .. $self->{max_retries}) {
     $self->_pace;
     my $r = $self->_call_transport($url);
     $self->{last_request} = $self->{clock}->();
     my $st = $r->{status} // 599;
-    if ($st == 200) {
-      my $data = eval { JSON::PP->new->utf8->decode($r->{content}) };
-      die "bad JSON from $url: $@" unless defined $data;
-      return $data;
-    }
+    return $r->{content} if $st == 200;
     my $retryable = $st == 429 || $st == 599 || $st >= 500;
     die "HTTP $st from $url: " . ($r->{reason} // '') . "\n" unless $retryable;
     die "giving up on $url after " . ($attempt + 1) . " attempts (last HTTP $st)\n"

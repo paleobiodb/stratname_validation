@@ -24,7 +24,11 @@ my $BRAVE = 'https://api.search.brave.com/res/v1/web/search';
 # paleobiodb.org's own stratigraphic-unit pages (confirmed in live testing --
 # a real Brave hit for "Gréseux de Florenville" was a mindat.org page
 # carrying PBDB's own data verbatim).
-my @EXCLUDED_DOMAINS = qw(paleobiodb.org macrostrat.org mindat.org);
+# wikipedia.org and wikiwand.com were added 2026-12-18 (user decision) after a
+# 50-name test batch: 8 of 22 confirmations rested only on one-line entries in
+# Wikipedia's "List of fossiliferous stratigraphic units" pages, which are
+# themselves compiled from PBDB (Fossilworks) data -- the same circularity.
+my @EXCLUDED_DOMAINS = qw(paleobiodb.org macrostrat.org mindat.org wikipedia.org wikiwand.com);
 
 my $ht = HTTP::Tiny->new;
 sub _qs { return $ht->www_form_urlencode({ map { ($_->[0] => $_->[1]) } @_ }) }  # HTTP::Tiny UTF-8-encodes wide strings itself
