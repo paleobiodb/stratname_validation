@@ -186,6 +186,16 @@ my %ctx = (name => 'Foo Formation', country_name => 'France', country_terms => [
   is($r->{rank_correction_candidate}, 'Member', 'soft mode surfaces the discrepancy as a candidate');
 }
 
+# a hit stating the rank as its code ("Fm") is the same rank as "Formation", not a correction
+{
+  my $o = ollama_with(content_resp('ok'), judgment_resp(rank_stated_in_hit => 'Fm'));
+  my $r = verify_step1(name => 'Foo Formation', bottom => 90, top => 60, hits => [$hit],
+                        ollama => $o, tools => $tools, db => $db, rank_mode => 'soft',
+                        country_name => 'France', country_terms => ['France'], rank_full => 'Formation');
+  is($r->{status}, 'valid');
+  ok(!defined $r->{rank_correction_candidate}, 'rank code equal to the given rank is no correction');
+}
+
 # verify_step1: a pipeline_error hit is skipped (not fatal, not miscounted),
 # and the run continues to the next hit
 {

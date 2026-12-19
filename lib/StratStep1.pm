@@ -431,6 +431,16 @@ sub _age_tier {
 # -- one verified hit is sufficient (Section 8). A country-mismatched but
 # otherwise context-appropriate hit doesn't stop the search (a country-matching
 # hit might still turn up), but is collected for a later step to judge Wrong
+# Lowercased full rank word, so a hit stating the code ("Fm", as Geolex.org's
+# pages do) compares equal to the row's "Formation" instead of reading as a
+# rank correction.
+sub _full_rank {
+  my ($r) = @_;
+  $r =~ s/^\s+|\s+$//g;
+  my ($code) = grep { lc eq lc $r } keys %StratRank::RANK_NAME;
+  return lc(defined $code ? $StratRank::RANK_NAME{$code} : $r);
+}
+
 sub _log_judged {
   my ($stratn_no, $name, $judged, $status) = @_;
   print STDERR "JUDGE stratn_no=$stratn_no name=\"$name\" hits_judged="
@@ -483,7 +493,7 @@ sub verify_step1 {
         next unless $ok;
       }
       my $rank_diff = defined $a{rank_full} && length($j->{rank_stated_in_hit} // '')
-                    && lc($j->{rank_stated_in_hit}) ne lc($a{rank_full});
+                    && _full_rank($j->{rank_stated_in_hit}) ne _full_rank($a{rank_full});
       _log_judged($stratn_no, $name, \@judged, 'valid');
       return {
         status                    => 'valid',
